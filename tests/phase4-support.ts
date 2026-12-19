@@ -569,12 +569,13 @@ export class FakeGateway implements PaymentGateway {
   validate = vi.fn(async (_valId: string): Promise<PaymentGatewayValidation> => {
     if (this.validationError) throw this.validationError;
     if (!this.shouldValidate || !this.lastInitiation) return { valid: false };
+    const status = this.validationStatusOverride ?? "VALID";
     return {
-      valid: true,
+      valid: status === "VALID",
       transactionId: this.validationTransactionIdOverride ?? this.lastInitiation.transactionId,
       amount: this.validationAmountOverride ?? this.lastInitiation.amount,
       currency: this.validationCurrencyOverride ?? "BDT",
-      status: this.validationStatusOverride ?? "VALID",
+      status,
     };
   });
 
