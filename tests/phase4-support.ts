@@ -18,6 +18,7 @@ import type {
   PaymentGateway,
   PaymentGatewayInitiation,
   PaymentGatewayInitiationResult,
+  PaymentGatewayTransaction,
   PaymentGatewayValidation,
 } from "../src/domain/services.js";
 import { BookingPaymentService } from "../src/services/payment.service.js";
@@ -552,7 +553,11 @@ export class FakeGateway implements PaymentGateway {
   failInitiation = false;
   validationAmountOverride: number | null = null;
   validationCurrencyOverride: string | null = null;
+  validationStatusOverride: string | null = null;
+  validationTransactionIdOverride: string | null = null;
   validationError: Error | null = null;
+  queryResult: PaymentGatewayTransaction | null = null;
+  queryError: Error | null = null;
   lastInitiation: PaymentGatewayInitiation | null = null;
   initiate = vi.fn(async (input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult> => {
     this.lastInitiation = input;
@@ -566,9 +571,22 @@ export class FakeGateway implements PaymentGateway {
     if (!this.shouldValidate || !this.lastInitiation) return { valid: false };
     return {
       valid: true,
-      transactionId: this.lastInitiation.transactionId,
+      transactionId: this.validationTransactionIdOverride ?? this.lastInitiation.transactionId,
       amount: this.validationAmountOverride ?? this.lastInitiation.amount,
       currency: this.validationCurrencyOverride ?? "BDT",
+      status: this.validationStatusOverride ?? "VALID",
+    };
+  });
+
+  queryTransaction = vi.fn(async (transactionId: string): Promise<PaymentGatewayTransaction | null> => {
+    if (this.queryError) throw this.queryError;
+    if (this.queryResult) return this.queryResult;
+    if (!this.lastInitiation) return null;
+    return {
+      transactionId,
+      valId: `VAL-QUERY-${transactionId}`,
+      amount: this.lastInitiation.amount,
+      currency: "BDT",
       status: "VALID",
     };
   });

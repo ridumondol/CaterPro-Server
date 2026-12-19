@@ -127,27 +127,32 @@ export class BookingPaymentService implements PaymentService {
     transactionId: string,
     valId?: string
   ): Promise<PaymentVerificationResult> {
-    const transaction = await this.transactions.findByTransactionId(transactionId);
-    if (!transaction) throw new AppError(404, "Transaction not found", "TRANSACTION_NOT_FOUND");
-
-    if (actor.role === "manager" || (actor.role === "customer" && transaction.customerId !== actor.id)) {
-      throw new AppError(403, "Access denied: you cannot verify this payment", "FORBIDDEN_OWNERSHIP");
+    if (actor.role !== "customer") {
+      throw new AppError(403, "Only customers can verify payments", "FORBIDDEN");
     }
-    if (actor.role !== "customer" && actor.role !== "admin") {
-      throw new AppError(403, "You do not have permission to verify payments", "FORBIDDEN");
+    const transaction = await this.ipnStorage(() =>
+      this.transactions.findByTransactionId(transactionId)
+    );
+    if (!transaction || transaction.customerId !== actor.id) {
+      throw new AppError(404, "Payment not found", "PAYMENT_NOT_FOUND");
     }
-
-    const booking = await this.bookings.findById(transaction.bookingId);
-    if (!booking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
+    const booking = await this.ipnStorage(() => this.bookings.findById(transaction.bookingId));
+    if (!booking || booking.customerId !== actor.id) {
+      throw new AppError(404, "Payment not found", "PAYMENT_NOT_FOUND");
+    }
     if (transaction.status === "Paid" && booking.paymentStatus === "Paid") {
       return { transaction, booking, alreadyPaid: true };
     }
 
-    const validationId = valId ?? transaction.valId;
+    let validationId = valId ?? transaction.valId ?? null;
     if (!validationId) {
-      throw new AppError(400, "Payment validation ID is required", "VALIDATION_ID_REQUIRED");
+      const queried = await this.gateway.queryTransaction(transaction.transactionId);
+      if (!queried?.valId) {
+        throw new AppError(400, "Payment validation ID is required", "VALIDATION_ID_REQUIRED");
+      }
+      validationId = queried.valId;
     }
-    return this.finalize(transaction, booking, validationId);
+    return this.finalize(transaction, booking, validationId, true);
   }
 
   async handleIpn(payload: Record<string, unknown>): Promise<PaymentVerificationResult> {
@@ -197,7 +202,7 @@ export class BookingPaymentService implements PaymentService {
     transaction: TransactionDocument,
     booking: Awaited<ReturnType<BookingRepository["findById"]>>,
     valId: string,
-    forIpn = false
+    preserveState = false
   ): Promise<PaymentVerificationResult> {
     if (!booking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
     if (booking.status !== "Completed") {
@@ -212,29 +217,28 @@ export class BookingPaymentService implements PaymentService {
       throw new AppError(400, "Payment response belongs to another transaction", "PAYMENT_VERIFICATION_FAILED");
     }
     if (!validation.valid) {
-      if (!forIpn) {
+      if (!preserveState) {
         await this.transactions.markFailed(String(transaction._id), "Gateway validation failed");
         await this.bookings.setPayment(String(booking._id), "Failed", transaction.transactionId);
       }
       throw new AppError(400, "Payment could not be verified", "PAYMENT_VERIFICATION_FAILED");
     }
     if (validation.amount !== transaction.amount || validation.currency !== "BDT") {
-      if (!forIpn) {
+      if (!preserveState) {
         await this.transactions.markFailed(String(transaction._id), "Gateway amount mismatch");
         await this.bookings.setPayment(String(booking._id), "Failed", transaction.transactionId);
       }
       throw new AppError(409, "Verified payment amount does not match the stored total", "AMOUNT_MISMATCH");
     }
 
-    const paid = forIpn
-      ? await this.ipnStorage(() => this.transactions.markPaid(String(transaction._id), valId))
-      : await this.transactions.markPaid(String(transaction._id), valId);
+    const paid = await this.ipnStorage(() =>
+      this.transactions.markPaid(String(transaction._id), valId)
+    );
     if (!paid) {
-      const current = forIpn
-        ? await this.ipnStorage(() => this.transactions.findById(String(transaction._id)))
-        : await this.transactions.findById(String(transaction._id));
+      const current = await this.ipnStorage(() =>
+        this.transactions.findById(String(transaction._id))
+      );
       if (current?.status === "Paid") {
-        if (!forIpn) return { transaction: current, booking, alreadyPaid: true };
         const currentBooking = await this.ipnStorage(() =>
           this.bookings.findById(transaction.bookingId)
         );
@@ -242,16 +246,10 @@ export class BookingPaymentService implements PaymentService {
       }
       throw new AppError(409, "Payment was already processed", "DUPLICATE_PAYMENT");
     }
-    const updatedBooking = forIpn
-      ? await this.ipnStorage(() =>
-          this.bookings.setPayment(String(booking._id), "Paid", transaction.transactionId)
-        )
-      : await this.bookings.setPayment(
-          String(booking._id),
-          "Paid",
-          transaction.transactionId
-        );
-    if (forIpn && !updatedBooking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
+    const updatedBooking = await this.ipnStorage(() =>
+      this.bookings.setPayment(String(booking._id), "Paid", transaction.transactionId)
+    );
+    if (!updatedBooking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
     return {
       transaction: paid,
       booking: updatedBooking ?? booking,

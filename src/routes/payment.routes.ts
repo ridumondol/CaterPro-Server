@@ -58,6 +58,25 @@ function classifyIpnFailure(error: unknown): {
   };
 }
 
+function logVerify(
+  level: "info" | "error",
+  event: string,
+  tranId: string,
+  status: number
+): void {
+  const line = JSON.stringify({ event, tran_id: tranId, status });
+  if (level === "info") console.info(line);
+  else console.error(line);
+}
+
+function classifyVerifyFailure(error: unknown): { status: number; event: string } {
+  if (error instanceof AppError) {
+    if (error.statusCode >= 500) return { status: 503, event: "verify.temporary_failure" };
+    return { status: error.statusCode, event: "verify.rejected" };
+  }
+  return { status: 500, event: "verify.unexpected_error" };
+}
+
 function validateIpnBody(req: Request, res: Response, next: NextFunction): void {
   validateRequest(sslcommerzIpnSchema)(req, res, (error?: unknown) => {
     if (!error) {
@@ -150,16 +169,57 @@ export function createPaymentRouter(
 
   router.post(
     "/verify",
+    requireRole("customer"),
     validateRequest(verifyPaymentSchema),
     asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
       const actor = currentUser(req);
       const { transactionId, valId } = req.body as ReturnType<typeof verifyPaymentSchema.parse>;
-      const result = await deps.payments.verify(actor, transactionId, valId);
-      res.status(200).json({
-        success: true,
-        message: result.alreadyPaid ? "Payment was already verified" : "Payment verified successfully",
-        data: { transaction: serializeTransaction(result.transaction), booking: serializeBooking(result.booking) },
-      });
+      try {
+        const result = await deps.payments.verify(actor, transactionId, valId);
+        logVerify(
+          "info",
+          result.alreadyPaid ? "verify.already_paid" : "verify.paid",
+          transactionId,
+          200
+        );
+        res.status(200).json({
+          success: true,
+          message: result.alreadyPaid ? "Payment was already verified" : "Payment verified successfully",
+          data: { transaction: serializeTransaction(result.transaction), booking: serializeBooking(result.booking) },
+        });
+      } catch (error) {
+        const failure = classifyVerifyFailure(error);
+        logVerify("error", failure.event, transactionId, failure.status);
+        if (failure.status === 500) {
+          res.status(500).json({
+            success: false,
+            message: "Internal server error",
+            requestId: randomUUID(),
+          });
+          return;
+        }
+        if (failure.status === 404) {
+          res.status(404).json({
+            success: false,
+            code: "PAYMENT_NOT_FOUND",
+            message: "Payment not found",
+          });
+          return;
+        }
+        if (failure.status === 503) {
+          res.status(503).json({
+            success: false,
+            code: "PAYMENT_TEMPORARY_FAILURE",
+            message: "Payment verification is temporarily unavailable",
+          });
+          return;
+        }
+        res.status(failure.status).json({
+          success: false,
+          code: "PAYMENT_VERIFICATION_FAILED",
+          message: "Payment could not be verified",
+        });
+      }
     })
   );
 

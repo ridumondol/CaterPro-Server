@@ -31,10 +31,19 @@ export interface PaymentGatewayValidation {
   status?: string;
 }
 
+export interface PaymentGatewayTransaction {
+  transactionId: string;
+  valId: string;
+  status?: string;
+  amount?: number;
+  currency?: string;
+}
+
 export interface PaymentGateway {
   isConfigured(): boolean;
   initiate(input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult>;
   validate(valId: string): Promise<PaymentGatewayValidation>;
+  queryTransaction(transactionId: string): Promise<PaymentGatewayTransaction | null>;
 }
 
 export interface PaymentInitiationResult {

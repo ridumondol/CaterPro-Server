@@ -3,6 +3,7 @@ import type {
   PaymentGateway,
   PaymentGatewayInitiation,
   PaymentGatewayInitiationResult,
+  PaymentGatewayTransaction,
   PaymentGatewayValidation,
 } from "../domain/services.js";
 import { AppError } from "../utils/AppError.js";
@@ -84,6 +85,44 @@ export class SslCommerzGateway implements PaymentGateway {
     return { gatewayUrl, sessionKey: requiredField(data, "sessionkey") || null };
   }
 
+  async queryTransaction(transactionId: string): Promise<PaymentGatewayTransaction | null> {
+    this.assertConfigured();
+
+    const url = new URL(`${this.baseUrl()}/validator/api/merchantTransIDvalidationAPI.php`);
+    url.searchParams.set("tran_id", transactionId);
+    url.searchParams.set("store_id", env.sslczStoreId);
+    url.searchParams.set("store_passwd", env.sslczStorePasswd);
+    url.searchParams.set("format", "json");
+
+    let response: Response;
+    try {
+      response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    } catch {
+      throw new AppError(502, "Payment transaction query is unreachable", "PAYMENT_GATEWAY_ERROR");
+    }
+
+    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!response.ok || String(data.APIConnect || "").toUpperCase() !== "DONE") return null;
+    const candidates = Array.isArray(data.element) ? data.element : [data];
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const record = candidate as Record<string, unknown>;
+      const returnedTranId = requiredField(record, "tran_id");
+      if (returnedTranId && returnedTranId !== transactionId) continue;
+      const valId = requiredField(record, "val_id");
+      if (!valId) continue;
+      const amount = Number(record.amount);
+      return {
+        transactionId: returnedTranId || transactionId,
+        valId,
+        status: String(record.status || "").toUpperCase() || undefined,
+        amount: Number.isFinite(amount) ? amount : undefined,
+        currency: String(record.currency || record.currency_type || "BDT"),
+      };
+    }
+    return null;
+  }
+
   async validate(valId: string): Promise<PaymentGatewayValidation> {
     this.assertConfigured();
 
@@ -107,7 +146,7 @@ export class SslCommerzGateway implements PaymentGateway {
     return {
       valid:
         response.ok &&
-        (status === "VALID" || status === "VALIDATED") &&
+        status === "VALID" &&
         Boolean(requiredField(data, "tran_id")) &&
         Number.isFinite(amount) &&
         amount > 0,
