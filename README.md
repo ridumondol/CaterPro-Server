@@ -82,6 +82,7 @@ Authentication uses BetterAuth JWTs verified against the configured JWKS endpoin
 5. Install dependencies with `npm install`, then start the development server with `npm run dev`.
 6. Checks: `npm run typecheck`, `npm test`, `npm run build`.
 7. To create the initial admin, set `SEED_ADMIN_NAME`, `SEED_ADMIN_EMAIL`, and `SEED_ADMIN_PASSWORD` locally and run `npm run seed:admin`.
+8. To prepare realistic sample categories and packages after a manager account exists, set the intended database environment and run `npm run seed:samples`.
 
 `SSLCZ_STORE_ID`, `SSLCZ_STORE_PASSWD`, `SSLCZ_IS_LIVE`, `GEMINI_API_KEY`, and `GEMINI_MODEL` may be left blank or defaulted: payment initiation or assistant requests then return a clear `503`. Tests use injected in-memory repositories and an injected environment; they do not connect to MongoDB, read the real `.env` file, or insert fake database records.
 
