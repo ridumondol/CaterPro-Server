@@ -99,11 +99,12 @@ describe("Express JWT verification with jose", () => {
     });
   });
 
-  it("rejects missing, invalid, expired, and wrong-audience tokens", async () => {
+  it("rejects missing, invalid, expired, wrong-issuer and wrong-audience tokens", async () => {
     const app = makeApp(async () => makeUser("customer"));
     const expired = await signTestJwt({
       expiresAt: Math.floor(Date.now() / 1000) - 60,
     });
+    const wrongIssuer = await signTestJwt({ issuer: "https://other.test" });
     const wrongAudience = await signTestJwt({ audience: "https://other.test" });
 
     const missing = await request(app).get("/api/v1/auth/me");
@@ -113,6 +114,9 @@ describe("Express JWT verification with jose", () => {
     const expiredRes = await request(app)
       .get("/api/v1/auth/me")
       .set("Authorization", `Bearer ${expired}`);
+    const issuerRes = await request(app)
+      .get("/api/v1/auth/me")
+      .set("Authorization", `Bearer ${wrongIssuer}`);
     const audienceRes = await request(app)
       .get("/api/v1/auth/me")
       .set("Authorization", `Bearer ${wrongAudience}`);
@@ -123,6 +127,8 @@ describe("Express JWT verification with jose", () => {
     expect(malformed.body.code).toBe("INVALID_TOKEN");
     expect(expiredRes.status).toBe(401);
     expect(expiredRes.body.code).toBe("INVALID_TOKEN");
+    expect(issuerRes.status).toBe(401);
+    expect(issuerRes.body.code).toBe("INVALID_TOKEN");
     expect(audienceRes.status).toBe(401);
     expect(audienceRes.body.code).toBe("INVALID_TOKEN");
   });
