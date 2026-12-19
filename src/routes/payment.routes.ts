@@ -1,4 +1,11 @@
-import { Router, type RequestHandler, type Response } from "express";
+import { randomUUID } from "node:crypto";
+import {
+  Router,
+  type NextFunction,
+  type Request,
+  type RequestHandler,
+  type Response,
+} from "express";
 import { requireRole } from "../middleware/rbac.middleware.js";
 import { validateRequest } from "../middleware/validate.middleware.js";
 import type { ApiDependencies } from "../services/dependencies.js";
@@ -14,6 +21,59 @@ import {
   verifyPaymentSchema,
 } from "../domain/schemas.js";
 
+function ipnTranId(body: unknown): string | null {
+  if (typeof body !== "object" || body === null) return null;
+  const candidate = (body as Record<string, unknown>).tran_id;
+  if (typeof candidate !== "string") return null;
+  return candidate.trim() || null;
+}
+
+function logIpn(
+  level: "info" | "error",
+  event: string,
+  tranId: string | null,
+  status: number,
+  code: string
+): void {
+  const line = JSON.stringify({ event, tran_id: tranId, status, code });
+  if (level === "info") console.info(line);
+  else console.error(line);
+}
+
+function classifyIpnFailure(error: unknown): {
+  status: number;
+  code: string;
+  event: string;
+} {
+  if (error instanceof AppError) {
+    if (error.statusCode >= 500) {
+      return { status: 503, code: error.code, event: "ipn.temporary_failure" };
+    }
+    return { status: error.statusCode, code: error.code, event: "ipn.rejected" };
+  }
+  return {
+    status: 500,
+    code: "INTERNAL_SERVER_ERROR",
+    event: "ipn.unexpected_error",
+  };
+}
+
+function validateIpnBody(req: Request, res: Response, next: NextFunction): void {
+  validateRequest(sslcommerzIpnSchema)(req, res, (error?: unknown) => {
+    if (!error) {
+      next();
+      return;
+    }
+    logIpn("error", "ipn.malformed_payload", ipnTranId(req.body), 400, "INVALID_IPN_PAYLOAD");
+    res.status(400).json({
+      success: false,
+      verified: false,
+      code: "IPN_VERIFICATION_FAILED",
+      message: "Payment callback could not be verified",
+    });
+  });
+}
+
 export function createPaymentRouter(
   authGuard: RequestHandler,
   deps: ApiDependencies
@@ -22,22 +82,45 @@ export function createPaymentRouter(
 
   router.post(
     "/sslcommerz/ipn",
-    validateRequest(sslcommerzIpnSchema),
+    validateIpnBody,
     asyncHandler(async (req, res: Response) => {
+      const tranId = ipnTranId(req.body);
       try {
         const result = await deps.payments.handleIpn(req.body as Record<string, unknown>);
+        logIpn(
+          "info",
+          result.alreadyPaid ? "ipn.already_paid" : "ipn.paid",
+          tranId,
+          200,
+          "OK"
+        );
         res.status(200).json({
           success: true,
           verified: true,
           message: "Payment verified",
           data: { transaction: serializeTransaction(result.transaction), booking: serializeBooking(result.booking) },
         });
-      } catch {
-        res.status(200).json({
+      } catch (error) {
+        const failure = classifyIpnFailure(error);
+        logIpn("error", failure.event, tranId, failure.status, failure.code);
+        if (failure.status === 500) {
+          res.status(500).json({
+            success: false,
+            verified: false,
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Internal server error",
+            requestId: randomUUID(),
+          });
+          return;
+        }
+        const temporary = failure.status === 503;
+        res.status(failure.status).json({
           success: false,
           verified: false,
-          code: "IPN_VERIFICATION_FAILED",
-          message: "Payment callback could not be verified",
+          code: temporary ? "IPN_TEMPORARY_FAILURE" : "IPN_VERIFICATION_FAILED",
+          message: temporary
+            ? "Payment callback could not be completed"
+            : "Payment callback could not be verified",
         });
       }
     })

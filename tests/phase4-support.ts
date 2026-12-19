@@ -551,6 +551,8 @@ export class FakeGateway implements PaymentGateway {
   shouldValidate = true;
   failInitiation = false;
   validationAmountOverride: number | null = null;
+  validationCurrencyOverride: string | null = null;
+  validationError: Error | null = null;
   lastInitiation: PaymentGatewayInitiation | null = null;
   initiate = vi.fn(async (input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult> => {
     this.lastInitiation = input;
@@ -560,12 +562,13 @@ export class FakeGateway implements PaymentGateway {
     return { gatewayUrl: `https://pay.test/${input.transactionId}`, sessionKey: `session-${input.transactionId}` };
   });
   validate = vi.fn(async (_valId: string): Promise<PaymentGatewayValidation> => {
+    if (this.validationError) throw this.validationError;
     if (!this.shouldValidate || !this.lastInitiation) return { valid: false };
     return {
       valid: true,
       transactionId: this.lastInitiation.transactionId,
       amount: this.validationAmountOverride ?? this.lastInitiation.amount,
-      currency: "BDT",
+      currency: this.validationCurrencyOverride ?? "BDT",
       status: "VALID",
     };
   });

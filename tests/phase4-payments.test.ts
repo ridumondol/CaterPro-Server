@@ -1,5 +1,8 @@
 import request from "supertest";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { env } from "../src/config/env.js";
+import { BookingPaymentService } from "../src/services/payment.service.js";
+import { AppError } from "../src/utils/AppError.js";
 import {
   createTestApp,
   makeBooking,
@@ -43,6 +46,10 @@ function setup(role: "customer" | "manager" | "admin" | undefined, userId = "cus
 
 async function initiate(app: ReturnType<typeof setup>["app"], overrides: Record<string, unknown> = {}) {
   return request(app).post("/api/v1/payments/initiate").send({ bookingId: "booking-completed", ...overrides });
+}
+
+function failingRepo<T extends object>(base: T, overrides: Partial<T>): T {
+  return Object.assign(Object.create(base) as T, overrides) as T;
 }
 
 describe("Phase 4 pay-after-completion initiation", () => {
@@ -116,6 +123,41 @@ describe("Phase 4 pay-after-completion initiation", () => {
     expect(ctx.store.transactions[0].status).toBe("Failed");
     expect(ctx.store.bookings[0].paymentStatus).toBe("Failed");
   });
+
+  it("builds callback URLs from SERVER_PUBLIC_URL and the first CLIENT_URL entry", async () => {
+    const ctx = setup("customer");
+    const original = {
+      clientUrl: env.clientUrl,
+      serverPublicUrl: env.serverPublicUrl,
+      betterAuthUrl: env.betterAuthUrl,
+      nodeEnv: env.nodeEnv,
+    };
+
+    Object.assign(env, {
+      clientUrl: "https://app.example.invalid/, https://admin.example.invalid",
+      serverPublicUrl: "https://api.example.invalid",
+      betterAuthUrl: "https://auth.example.invalid",
+      nodeEnv: "development",
+    });
+
+    try {
+      const res = await initiate(ctx.app);
+      expect(res.status).toBe(200);
+
+      const input = ctx.gateway.lastInitiation;
+      expect(input).not.toBeNull();
+      const transactionId = input!.transactionId;
+      const encodedId = encodeURIComponent(transactionId);
+      expect(input).toMatchObject({
+        ipnUrl: "https://api.example.invalid/api/v1/payments/sslcommerz/ipn",
+        successUrl: `https://app.example.invalid/api/payments/return?payment=success&tran_id=${encodedId}`,
+        failUrl: `https://app.example.invalid/api/payments/return?payment=failed&tran_id=${encodedId}`,
+        cancelUrl: `https://app.example.invalid/api/payments/return?payment=cancelled&tran_id=${encodedId}`,
+      });
+    } finally {
+      Object.assign(env, original);
+    }
+  });
 });
 
 describe("Phase 4 payment verification and duplicate prevention", () => {
@@ -125,6 +167,24 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
     expect(initiated.status).toBe(200);
     const transactionId = initiated.body.data.transaction.transactionId as string;
     return { ...ctx, transactionId };
+  }
+
+  function appWithPayments(
+    ctx: ReturnType<typeof setup> & { transactionId: string },
+    payments: BookingPaymentService
+  ) {
+    return createTestApp({
+      role: "customer",
+      userId: "customer-1",
+      seed: {
+        categories: [category],
+        packages: [pkg],
+        bookings: [ctx.booking],
+        transactions: ctx.store.transactions,
+      },
+      gateway: ctx.gateway,
+      api: { payments },
+    }).app;
   }
 
   it("marks transaction and booking Paid only after backend verification", async () => {
@@ -224,8 +284,259 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
     expect(ctx.store.bookings[0].paymentStatus).toBe("Paid");
 
     const invalid = await request(ctx.app).post("/api/v1/payments/sslcommerz/ipn").send({});
-    expect(invalid.status).toBe(200);
+    expect(invalid.status).toBe(400);
     expect(invalid.body.verified).toBe(false);
+    expect(ctx.store.transactions.filter((item) => item.status === "Paid")).toHaveLength(1);
+  });
+
+  it("accepts a urlencoded IPN POST without an Authorization header", async () => {
+    const ctx = await paidFlow();
+
+    const ipn = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .type("form")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-FORM", status: "VALID" });
+
+    expect(ipn.status).toBe(200);
+    expect(ipn.body.verified).toBe(true);
+    expect(ctx.store.transactions[0].status).toBe("Paid");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Paid");
+  });
+
+  it("does not change status twice or create a second payment when IPN is repeated", async () => {
+    const ctx = await paidFlow();
+
+    const first = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .type("form")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-REPEAT", status: "VALID" });
+    expect(first.status).toBe(200);
+    expect(first.body.verified).toBe(true);
+
+    const paidAt = ctx.store.transactions[0].paidAt?.toISOString();
+
+    const second = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .type("form")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-REPEAT-2", status: "VALID" });
+    expect(second.status).toBe(200);
+    expect(second.body.verified).toBe(true);
+
+    expect(ctx.gateway.validate).toHaveBeenCalledTimes(1);
+    expect(ctx.store.transactions).toHaveLength(1);
+    expect(ctx.store.transactions.filter((item) => item.status === "Paid")).toHaveLength(1);
+    expect(ctx.store.transactions[0].valId).toBe("VAL-REPEAT");
+    expect(ctx.store.transactions[0].paidAt?.toISOString()).toBe(paidAt);
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Paid");
+  });
+
+  it("returns 503 without recording a paid transaction when the gateway is unreachable", async () => {
+    const ctx = await paidFlow();
+    ctx.gateway.validationError = new AppError(502, "gateway unreachable", "PAYMENT_GATEWAY_ERROR");
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-NETWORK", status: "VALID" });
+
+    expect(res.status).toBe(503);
+    expect(res.body.verified).toBe(false);
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("returns 503 without marking the booking Paid when marking the transaction fails", async () => {
+    const ctx = await paidFlow();
+    const failingTransactions = failingRepo(ctx.repos.transactions, {
+      markPaid: async () => {
+        throw new Error("database-unavailable-marker");
+      },
+    });
+    const app = appWithPayments(
+      ctx,
+      new BookingPaymentService(ctx.repos.bookings, failingTransactions, ctx.gateway)
+    );
+
+    const res = await request(app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-DB", status: "VALID" });
+
+    expect(res.status).toBe(503);
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("repairs a booking left unpaid after a partial failure on the next IPN", async () => {
+    const ctx = await paidFlow();
+    let failBookingUpdate = true;
+    const failingBookings = failingRepo(ctx.repos.bookings, {
+      setPayment: async (...args: Parameters<typeof ctx.repos.bookings.setPayment>) => {
+        if (failBookingUpdate) throw new Error("booking-update-unavailable");
+        return ctx.repos.bookings.setPayment(...args);
+      },
+    });
+    const failingApp = appWithPayments(
+      ctx,
+      new BookingPaymentService(failingBookings, ctx.repos.transactions, ctx.gateway)
+    );
+
+    const first = await request(failingApp)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-PARTIAL", status: "VALID" });
+    expect(first.status).toBe(503);
+    expect(ctx.store.transactions[0].status).toBe("Paid");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+
+    failBookingUpdate = false;
+    const retryApp = appWithPayments(
+      ctx,
+      new BookingPaymentService(ctx.repos.bookings, ctx.repos.transactions, ctx.gateway)
+    );
+    const retry = await request(retryApp)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-PARTIAL-RETRY", status: "VALID" });
+
+    expect(retry.status).toBe(200);
+    expect(retry.body.verified).toBe(true);
+    expect(ctx.gateway.validate).toHaveBeenCalledTimes(1);
+    expect(ctx.store.transactions).toHaveLength(1);
+    expect(ctx.store.transactions.filter((item) => item.status === "Paid")).toHaveLength(1);
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Paid");
+  });
+
+  it("returns 4xx without state changes when the verified amount or currency mismatches", async () => {
+    const amountCtx = await paidFlow();
+    amountCtx.gateway.validationAmountOverride = 1;
+    const amountRes = await request(amountCtx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: amountCtx.transactionId, val_id: "VAL-AMOUNT", status: "VALID" });
+    expect(amountRes.status).toBe(409);
+    expect(amountCtx.store.transactions[0].status).toBe("Pending");
+    expect(amountCtx.store.bookings[0].paymentStatus).not.toBe("Paid");
+
+    const currencyCtx = await paidFlow();
+    currencyCtx.gateway.validationCurrencyOverride = "USD";
+    const currencyRes = await request(currencyCtx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: currencyCtx.transactionId, val_id: "VAL-CURRENCY", status: "VALID" });
+    expect(currencyRes.status).toBe(409);
+    expect(currencyCtx.store.transactions[0].status).toBe("Pending");
+    expect(currencyCtx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("returns 4xx without state changes when the gateway says the transaction is not VALID", async () => {
+    const ctx = await paidFlow();
+    ctx.gateway.shouldValidate = false;
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-INVALID", status: "FAILED" });
+
+    expect(res.status).toBe(400);
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.transactions[0].failureReason).toBeNull();
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("returns 404 for an unknown tran_id without changing state", async () => {
+    const ctx = await paidFlow();
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: "TX-UNKNOWN", val_id: "VAL-UNKNOWN", status: "VALID" });
+
+    expect(res.status).toBe(404);
+    expect(ctx.gateway.validate).not.toHaveBeenCalled();
+    expect(ctx.store.transactions).toHaveLength(1);
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("returns 400 for missing required fields without changing state", async () => {
+    const ctx = await paidFlow();
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ status: "VALID" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("IPN_VERIFICATION_FAILED");
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("returns 400 for a malformed body and logs no body or test-only secret", async () => {
+    const ctx = await paidFlow();
+    const fakeStorePasswordMarker = "test-only-secret-value";
+    const bodyMarker = "MALFORMED-BODY-MARKER";
+    const previousStorePassword = process.env.SSLCZ_STORE_PASSWD;
+    process.env.SSLCZ_STORE_PASSWD = fakeStorePasswordMarker;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    try {
+      const res = await request(ctx.app)
+        .post("/api/v1/payments/sslcommerz/ipn")
+        .send([bodyMarker]);
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe("IPN_VERIFICATION_FAILED");
+      expect(JSON.stringify(res.body)).not.toContain(bodyMarker);
+      expect(ctx.store.transactions[0].status).toBe("Pending");
+      expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+
+      const logged = [...errorSpy.mock.calls, ...infoSpy.mock.calls]
+        .map((call) => call.map((part) => String(part)).join(" "))
+        .join("\n");
+      expect(logged).not.toContain(fakeStorePasswordMarker);
+      expect(logged).not.toContain(bodyMarker);
+      expect(logged).toContain("ipn.malformed_payload");
+      expect(logged).toContain("400");
+    } finally {
+      errorSpy.mockRestore();
+      infoSpy.mockRestore();
+      if (previousStorePassword === undefined) delete process.env.SSLCZ_STORE_PASSWD;
+      else process.env.SSLCZ_STORE_PASSWD = previousStorePassword;
+    }
+  });
+
+  it("returns a generic 500 and logs no body or secret for an unexpected exception", async () => {
+    const ctx = await paidFlow();
+    const fakeStorePasswordMarker = "test-only-secret-value";
+    const internalDetailMarker = "internal-detail-must-not-leak";
+    const bodyMarker = "VAL-LOG-MARKER";
+    const previousStorePassword = process.env.SSLCZ_STORE_PASSWD;
+    process.env.SSLCZ_STORE_PASSWD = fakeStorePasswordMarker;
+    ctx.gateway.validationError = new Error(internalDetailMarker);
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    try {
+      const res = await request(ctx.app)
+        .post("/api/v1/payments/sslcommerz/ipn")
+        .send({ tran_id: ctx.transactionId, val_id: bodyMarker, status: "VALID" });
+
+      expect(res.status).toBe(500);
+      expect(res.body.code).toBe("INTERNAL_SERVER_ERROR");
+      expect(res.body.message).toBe("Internal server error");
+      expect(typeof res.body.requestId).toBe("string");
+      expect(JSON.stringify(res.body)).not.toContain(internalDetailMarker);
+      expect(JSON.stringify(res.body)).not.toContain(bodyMarker);
+
+      const logged = [...errorSpy.mock.calls, ...infoSpy.mock.calls]
+        .map((call) => call.map((part) => String(part)).join(" "))
+        .join("\n");
+      expect(logged).not.toContain(fakeStorePasswordMarker);
+      expect(logged).not.toContain(bodyMarker);
+      expect(logged).not.toContain(internalDetailMarker);
+      expect(logged).toContain("ipn.unexpected_error");
+      expect(logged).toContain("500");
+    } finally {
+      errorSpy.mockRestore();
+      infoSpy.mockRestore();
+      if (previousStorePassword === undefined) delete process.env.SSLCZ_STORE_PASSWD;
+      else process.env.SSLCZ_STORE_PASSWD = previousStorePassword;
+    }
   });
 });
 
