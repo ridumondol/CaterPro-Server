@@ -1,0 +1,83 @@
+import type { AuthenticatedUser } from "../types/auth.types.js";
+import type {
+  BookingDocument,
+  PackageDocument,
+  TransactionDocument,
+} from "./types.js";
+
+export interface PaymentGatewayInitiation {
+  transactionId: string;
+  amount: number;
+  customerName: string;
+  customerEmail: string;
+  customerPhone?: string | null;
+  productName: string;
+  successUrl: string;
+  failUrl: string;
+  cancelUrl: string;
+  ipnUrl: string;
+}
+
+export interface PaymentGatewayInitiationResult {
+  gatewayUrl: string;
+  sessionKey?: string | null;
+}
+
+export interface PaymentGatewayValidation {
+  valid: boolean;
+  transactionId?: string;
+  amount?: number;
+  currency?: string;
+  status?: string;
+}
+
+export interface PaymentGateway {
+  isConfigured(): boolean;
+  initiate(input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult>;
+  validate(valId: string): Promise<PaymentGatewayValidation>;
+}
+
+export interface PaymentInitiationResult {
+  transaction: TransactionDocument;
+  booking: BookingDocument;
+  gatewayUrl: string;
+  reused: boolean;
+}
+
+export interface PaymentVerificationResult {
+  transaction: TransactionDocument;
+  booking: BookingDocument;
+  alreadyPaid: boolean;
+}
+
+export interface PaymentService {
+  initiate(actor: AuthenticatedUser, bookingId: string): Promise<PaymentInitiationResult>;
+  verify(
+    actor: AuthenticatedUser,
+    transactionId: string,
+    valId?: string
+  ): Promise<PaymentVerificationResult>;
+  handleIpn(payload: Record<string, unknown>): Promise<PaymentVerificationResult>;
+}
+
+export interface AiAssistantResult {
+  answer: string;
+  packageIds: string[];
+  groundedPackageIds: string[];
+}
+
+export interface AiGenerator {
+  generate(prompt: string): Promise<string>;
+}
+
+export interface AiAssistantService {
+  answer(message: string, packages: PackageDocument[]): Promise<AiAssistantResult>;
+}
+
+export type AnalyticsResult = Record<string, unknown>;
+
+export interface AnalyticsService {
+  customer(customerId: string): Promise<AnalyticsResult>;
+  manager(managerId: string): Promise<AnalyticsResult>;
+  admin(): Promise<AnalyticsResult>;
+}
