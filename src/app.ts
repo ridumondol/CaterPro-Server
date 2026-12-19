@@ -1,11 +1,40 @@
-import express, { Request, Response, NextFunction } from "express";
+import express, { type Request, type Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
 import { env } from "./config/env.js";
+import { errorHandler, notFoundHandler } from "./middleware/error.middleware.js";
+import { verifyAuth as defaultVerifyAuth } from "./middleware/auth.middleware.js";
+import {
+  createAuthRouter,
+  createUserRouter,
+  type AuthRouterDeps,
+} from "./routes/auth.routes.js";
+import { createAdminRouter } from "./routes/admin.routes.js";
+import { createAiRouter } from "./routes/ai.routes.js";
+import { createAnalyticsRouter } from "./routes/analytics.routes.js";
+import { createBookingRouter } from "./routes/booking.routes.js";
+import { createCategoryRouter } from "./routes/category.routes.js";
+import { createContactRouter } from "./routes/contact.routes.js";
+import { createPackageRouter } from "./routes/package.routes.js";
+import { createPaymentRouter } from "./routes/payment.routes.js";
+import { createReviewRouter } from "./routes/review.routes.js";
+import { createDefaultApiDependencies, type ApiDependencies } from "./services/dependencies.js";
 
-export function createApp() {
+export interface CreateAppOptions {
+  /** Overrides for auth dependencies, primarily used in tests. */
+  auth?: AuthRouterDeps;
+  /** Overrides for domain repositories/services, primarily used in tests. */
+  api?: Partial<ApiDependencies>;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  const authGuard = options.auth?.verifyAuth || defaultVerifyAuth;
+  const api: ApiDependencies = {
+    ...createDefaultApiDependencies(),
+    ...(options.api ?? {}),
+  };
 
   app.use(helmet());
   app.use(
@@ -27,20 +56,20 @@ export function createApp() {
     });
   });
 
-  app.use((_req: Request, res: Response) => {
-    res.status(404).json({
-      success: false,
-      message: "API route not found",
-    });
-  });
+  app.use("/api/v1/auth", createAuthRouter(options.auth).router);
+  app.use("/api/v1/users", createUserRouter(options.auth));
+  app.use("/api/v1/admin", createAdminRouter(authGuard, api));
+  app.use("/api/v1/categories", createCategoryRouter(authGuard, api));
+  app.use("/api/v1/packages", createPackageRouter(authGuard, api));
+  app.use("/api/v1/bookings", createBookingRouter(authGuard, api));
+  app.use("/api/v1/payments", createPaymentRouter(authGuard, api));
+  app.use("/api/v1/reviews", createReviewRouter(authGuard, api));
+  app.use("/api/v1/analytics", createAnalyticsRouter(authGuard, api));
+  app.use("/api/v1/ai", createAiRouter(authGuard, api));
+  app.use("/api/v1/contact", createContactRouter(authGuard, api));
 
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    res.status(500).json({
-      success: false,
-      message:
-        env.nodeEnv === "production" ? "Internal server error" : err.message,
-    });
-  });
+  app.use(notFoundHandler);
+  app.use(errorHandler);
 
   return app;
 }
