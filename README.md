@@ -86,7 +86,7 @@ Authentication uses BetterAuth JWTs verified against the configured JWKS endpoin
 `SSLCZ_STORE_ID`, `SSLCZ_STORE_PASSWD`, `SSLCZ_IS_LIVE`, `GEMINI_API_KEY`, and `GEMINI_MODEL` may be left blank or defaulted: payment initiation or assistant requests then return a clear `503`. Tests use injected in-memory repositories and an injected environment; they do not connect to MongoDB, read the real `.env` file, or insert fake database records.
 
 ## Verification
-- `npm test`: 11 test files, 62 tests passed.
+- `npm test`: 11 test files, 83 tests passed.
 - `npm run typecheck`: passed.
 - `npm run build`: passed.
 - Lint: no `lint` script is configured.
