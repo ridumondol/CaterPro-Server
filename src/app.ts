@@ -36,11 +36,23 @@ export function createApp(options: CreateAppOptions = {}) {
     ...(options.api ?? {}),
   };
 
+  const allowedOrigins = env.clientUrl
+    .split(",")
+    .map((origin) => origin.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+
   app.use(helmet());
   app.use(
     cors({
-      origin: env.clientUrl.split(",").map((origin) => origin.trim()),
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        const normalized = origin.trim().replace(/\/+$/, "");
+        if (allowedOrigins.includes(normalized)) return callback(null, true);
+        return callback(null, false);
+      },
       credentials: true,
+      allowedHeaders: ["Authorization", "Content-Type"],
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     })
   );
   app.use(morgan(env.nodeEnv === "production" ? "combined" : "dev"));

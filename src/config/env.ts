@@ -5,41 +5,102 @@ dotenv.config();
 
 const LOCAL_MONGODB_URI = "mongodb://127.0.0.1:27017";
 const LOCAL_MONGODB_DB_NAME = "caterpro_local";
+const LOCAL_SERVER_PUBLIC_URL = "http://localhost:5000";
+const DISALLOWED_PROD_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1"]);
 
-function isLocalMongoUri(uri: string): boolean {
-  if (!uri.trim() || uri.startsWith("mongodb+srv://")) return false;
+function isLocalHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return DISALLOWED_PROD_HOSTS.has(normalized);
+}
+
+function isValidMongoUri(uri: string): boolean {
+  const trimmed = uri.trim();
+  if (!trimmed) return false;
+  if (!trimmed.startsWith("mongodb://") && !trimmed.startsWith("mongodb+srv://")) {
+    return false;
+  }
 
   try {
-    const url = new URL(uri);
-    const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    const localHosts = new Set(["localhost", "127.0.0.1", "::1"]);
-    return url.protocol === "mongodb:" && localHosts.has(hostname);
+    const url = new URL(trimmed);
+    return Boolean(url.hostname);
   } catch {
     return false;
   }
 }
 
-const envSchema = z.object({
+function isAbsoluteHttpUrl(value: string): URL | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function isValidServerPublicUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.endsWith("/")) return false;
+  if (/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(trimmed)) return false;
+
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:") return false;
+    if (isLocalHost(url.hostname)) return false;
+    if (url.username || url.password) return false;
+    if (url.pathname !== "/" || url.search || url.hash) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeClientOrigins(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((entry) => entry.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+}
+
+function validateClientUrl(raw: string, isProd: boolean): boolean {
+  const parts = raw.split(",");
+  if (parts.length === 0) return false;
+
+  for (const part of parts) {
+    const trimmed = part.trim().replace(/\/+$/, "");
+    if (!trimmed || trimmed === "*") return false;
+    const url = isAbsoluteHttpUrl(trimmed);
+    if (!url) return false;
+    if (isProd && isLocalHost(url.hostname)) return false;
+  }
+  return true;
+}
+
+const devEnvSchema = z.object({
   PORT: z.coerce.number().int().positive().default(5000),
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
   CLIENT_URL: z.string().default("http://localhost:3000"),
+  SERVER_PUBLIC_URL: z
+    .string()
+    .trim()
+    .min(1, "SERVER_PUBLIC_URL cannot be empty")
+    .default(LOCAL_SERVER_PUBLIC_URL),
   MONGODB_URI: z
     .string()
     .trim()
     .refine(
-      isLocalMongoUri,
-      "MONGODB_URI must use a local MongoDB instance (mongodb://localhost, 127.0.0.1, or ::1); Atlas/mongodb+srv is not allowed"
+      isValidMongoUri,
+      "MONGODB_URI must be a valid mongodb:// or mongodb+srv:// connection string"
     )
     .default(LOCAL_MONGODB_URI),
   MONGODB_DB_NAME: z
     .string()
     .trim()
-    .refine(
-      (value) => value === LOCAL_MONGODB_DB_NAME,
-      `Only the local ${LOCAL_MONGODB_DB_NAME} database is allowed in this phase`
-    )
+    .min(1, "MONGODB_DB_NAME cannot be empty")
     .default(LOCAL_MONGODB_DB_NAME),
   BETTER_AUTH_URL: z.string().default("http://localhost:3000"),
   BETTER_AUTH_JWKS_URL: z
@@ -60,36 +121,101 @@ const envSchema = z.object({
   SEED_ADMIN_PASSWORD: z.string().default(""),
 });
 
-const parsed = envSchema.parse(process.env);
+export function parseEnv(rawEnv: Record<string, string | undefined>) {
+  const nodeEnv = rawEnv.NODE_ENV ?? "development";
 
-export const env = {
-  port: parsed.PORT,
-  nodeEnv: parsed.NODE_ENV,
-  clientUrl: parsed.CLIENT_URL,
-  mongodbUri: parsed.MONGODB_URI,
-  mongodbDbName: parsed.MONGODB_DB_NAME,
-  betterAuthUrl: parsed.BETTER_AUTH_URL,
-  betterAuthJwksUrl: parsed.BETTER_AUTH_JWKS_URL,
-  betterAuthIssuer: parsed.BETTER_AUTH_ISSUER,
-  betterAuthAudience: parsed.BETTER_AUTH_AUDIENCE,
-  sslczStoreId: parsed.SSLCZ_STORE_ID,
-  sslczStorePasswd: parsed.SSLCZ_STORE_PASSWD,
-  sslczIsLive: parsed.SSLCZ_IS_LIVE,
-  geminiApiKey: parsed.GEMINI_API_KEY,
-  geminiModel: parsed.GEMINI_MODEL,
-  seedAdminName: parsed.SEED_ADMIN_NAME,
-  seedAdminEmail: parsed.SEED_ADMIN_EMAIL,
-  seedAdminPassword: parsed.SEED_ADMIN_PASSWORD,
-};
+  if (nodeEnv === "production") {
+    const failing: string[] = [];
+
+    const clientUrl = rawEnv.CLIENT_URL?.trim() ?? "";
+    if (!clientUrl || !validateClientUrl(clientUrl, true)) {
+      failing.push("CLIENT_URL");
+    }
+
+    const mongoUri = rawEnv.MONGODB_URI?.trim() ?? "";
+    if (!mongoUri || !isValidMongoUri(mongoUri)) {
+      failing.push("MONGODB_URI");
+    } else {
+      try {
+        const parsedMongo = new URL(mongoUri);
+        if (isLocalHost(parsedMongo.hostname)) {
+          failing.push("MONGODB_URI");
+        }
+      } catch {
+        failing.push("MONGODB_URI");
+      }
+    }
+
+    const mongoDbName = rawEnv.MONGODB_DB_NAME?.trim() ?? "";
+    if (!mongoDbName) {
+      failing.push("MONGODB_DB_NAME");
+    }
+
+    const requiredProdUrls = [
+      "BETTER_AUTH_URL",
+      "BETTER_AUTH_JWKS_URL",
+      "BETTER_AUTH_ISSUER",
+      "BETTER_AUTH_AUDIENCE",
+    ] as const;
+
+    for (const key of requiredProdUrls) {
+      const value = rawEnv[key]?.trim() ?? "";
+      const url = isAbsoluteHttpUrl(value);
+      if (!url || isLocalHost(url.hostname)) {
+        failing.push(key);
+      }
+    }
+
+    if (!isValidServerPublicUrl(rawEnv.SERVER_PUBLIC_URL?.trim() ?? "")) {
+      failing.push("SERVER_PUBLIC_URL");
+    }
+
+    if (failing.length > 0) {
+      const unique = [...new Set(failing)];
+      throw new Error(
+        `Invalid production environment configuration. Check these variables: ${unique.join(", ")}`
+      );
+    }
+  }
+
+  const parsed = devEnvSchema.parse(rawEnv);
+  const normalizedClientUrl =
+    parsed.NODE_ENV === "production"
+      ? normalizeClientOrigins(parsed.CLIENT_URL).join(",")
+      : parsed.CLIENT_URL;
+
+  return {
+    port: parsed.PORT,
+    nodeEnv: parsed.NODE_ENV,
+    clientUrl: normalizedClientUrl,
+    serverPublicUrl: parsed.SERVER_PUBLIC_URL,
+    mongodbUri: parsed.MONGODB_URI,
+    mongodbDbName: parsed.MONGODB_DB_NAME,
+    betterAuthUrl: parsed.BETTER_AUTH_URL,
+    betterAuthJwksUrl: parsed.BETTER_AUTH_JWKS_URL,
+    betterAuthIssuer: parsed.BETTER_AUTH_ISSUER,
+    betterAuthAudience: parsed.BETTER_AUTH_AUDIENCE,
+    sslczStoreId: parsed.SSLCZ_STORE_ID,
+    sslczStorePasswd: parsed.SSLCZ_STORE_PASSWD,
+    sslczIsLive: parsed.SSLCZ_IS_LIVE,
+    geminiApiKey: parsed.GEMINI_API_KEY,
+    geminiModel: parsed.GEMINI_MODEL,
+    seedAdminName: parsed.SEED_ADMIN_NAME,
+    seedAdminEmail: parsed.SEED_ADMIN_EMAIL,
+    seedAdminPassword: parsed.SEED_ADMIN_PASSWORD,
+  };
+}
+
+export const env = parseEnv(process.env);
 
 export function requireMongoEnv(): { uri: string; dbName: string } {
-  if (!isLocalMongoUri(env.mongodbUri)) {
+  if (!isValidMongoUri(env.mongodbUri)) {
     throw new Error(
-      "Only a local MongoDB URI is allowed. Atlas/mongodb+srv connections are disabled in this phase."
+      "MONGODB_URI must be a valid mongodb:// or mongodb+srv:// connection string."
     );
   }
-  if (env.mongodbDbName !== LOCAL_MONGODB_DB_NAME) {
-    throw new Error(`Only the ${LOCAL_MONGODB_DB_NAME} database is allowed in this phase.`);
+  if (!env.mongodbDbName.trim()) {
+    throw new Error("MONGODB_DB_NAME must not be empty.");
   }
   return {
     uri: env.mongodbUri,

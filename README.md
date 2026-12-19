@@ -1,27 +1,29 @@
-# CaterPro – Backend Server
+# CaterPro – Server
 
 ## Project Purpose
-CaterPro is a catering service management platform connecting customers with catering businesses. This server is the Express.js + TypeScript REST API for Phase 4 business logic: catalogue management, server-side booking pricing, pay-after-completion payments, reviews, role-scoped analytics, contact messages, and the CaterPro Assistant.
+CaterPro is a catering service management platform connecting customers with catering businesses. This repository is the Express.js + TypeScript REST API implementing catalogue management, server-side booking pricing, pay-after-completion payments, reviews, role-scoped analytics, contact messages, and the CaterPro Assistant.
 
-This phase uses **local MongoDB (`caterpro_local`) only**. Atlas/`mongodb+srv://` connections are rejected by configuration. No deployment or live URL is part of this phase.
+## Live URL
+TBD after deployment
 
-## Key Features (Implemented)
-- BetterAuth JWT/JWKS verification with `admin`, `manager`, and `customer` roles.
+## Key Features
+- BetterAuth JWT/JWKS verification with `jose`; roles are `customer`, `manager`, and `admin`.
 - Admin user listing/search, manager account creation, role changes, and activation control.
-- Categories and packages CRUD; menu items are embedded in package documents.
-- Backend package search, category/price filters, sorting, featured filter, and pagination.
-- Booking requests with server-calculated totals and stored price/menu/manager snapshots.
+- Categories and packages CRUD with embedded menu items; packages linked to bookings are archived instead of hard-deleted.
+- Public catalogue search, category/price filters, sorting, featured filter, and pagination.
+- Booking requests with totals calculated on the server and stored price/menu/manager snapshots.
 - Manager accept/reject and `Confirmed → Preparation → In Progress → Completed` workflow.
-- SSLCommerz pay-after-completion initiation, backend validation, duplicate-payment prevention, and transaction history.
+- SSLCommerz pay-after-completion initiation, gateway-side validation, duplicate-payment prevention, and transaction history. Manual payment status changes are rejected.
 - Customer reviews restricted to completed and paid bookings.
 - MongoDB aggregation analytics for customer, manager, and admin scopes.
 - Grounded Gemini CaterPro Assistant using only published catalogue data.
 - Public contact submission with an admin-only inbox.
 - Shared Zod schemas, serializers, error handling, and dependency injection for tests.
+- Production environment validation that requires named variables and rejects localhost origins and connection strings; CORS origins are the exact `CLIENT_URL` list.
 
 ## NPM Packages Used
 - Runtime: `express`, `cors`, `helmet`, `morgan`, `dotenv`, `mongodb`, `jose`, `zod`, `@google/genai`
-- Development/test: `typescript`, `tsx`, `vitest`, `supertest`, `@types/*`, `@better-auth/utils`
+- Development/test: `typescript`, `tsx`, `vitest`, `supertest`, `@types/cors`, `@types/express`, `@types/morgan`, `@types/node`, `@types/supertest`, `@better-auth/utils`
 
 ## Implemented API Endpoints
 All routes are prefixed with `/api/v1`.
@@ -29,39 +31,34 @@ All routes are prefixed with `/api/v1`.
 ### Health and authentication
 - `GET /health` — public service health check.
 - `GET /auth/me` — authenticated user profile.
-- `GET /auth/customer-zone` — customer/admin.
-- `GET /auth/manager-zone` — manager/admin.
-- `GET /auth/admin-zone` — admin only.
+- `GET /auth/customer-zone`, `GET /auth/manager-zone`, `GET /auth/admin-zone` — role-scoped checks.
 - `GET /auth/ownership-check/:ownerId` — owner or admin.
-- `PATCH /users/profile` — update the authenticated user's safe profile fields.
+- `PATCH /users/profile` — update the authenticated user's safe profile fields; privileged fields are rejected.
 
 ### Admin
-- `GET /admin/users` — list/search users by role, name, or email.
-- `GET /admin/users/:id` — user detail.
-- `POST /admin/managers` — create a manager with a BetterAuth-compatible credential account.
+- `GET /admin/users`, `GET /admin/users/:id` — list and detail.
+- `POST /admin/managers` — create a manager account.
 - `PATCH /admin/users/:id/role` — change role; self-role change is blocked.
 - `PATCH /admin/users/:id/status` — activate/deactivate; self-deactivation is blocked.
 
 ### Categories and packages
 - `GET /categories/active` — public active categories.
-- `GET /categories` — paginated category list.
-- `GET /categories/:id` — category detail.
+- `GET /categories`, `GET /categories/:id` — paginated list and detail.
 - `POST /categories`, `PATCH /categories/:id`, `DELETE /categories/:id` — admin only.
 - `GET /packages` — public published catalogue with `search`, `category`, `minPrice`, `maxPrice`, `sort`, `featured`, `page`, `limit`.
 - `GET /packages/mine` — manager/admin package list, including archived items.
 - `GET /packages/:id` — public package detail with embedded menu and business information.
-- `POST /packages`, `PATCH /packages/:id`, `DELETE /packages/:id` — manager owns the package or admin moderates it. Packages linked to bookings are archived instead of hard-deleted.
+- `POST /packages`, `PATCH /packages/:id`, `DELETE /packages/:id` — manager owns the package or admin moderates it.
 
 ### Bookings
-- `GET /bookings` — customer's own, manager's assigned, or all bookings for admin.
-- `POST /bookings` — customer booking request; total is calculated server-side.
-- `GET /bookings/:id` — ownership/RBAC-scoped detail using stored snapshots.
+- `GET /bookings`, `GET /bookings/:id` — role- and ownership-scoped reads using stored snapshots.
+- `POST /bookings` — customer request; total is calculated server-side from the package price.
 - `POST /bookings/:id/cancel` — customer cancels only a pending request.
 - `POST /bookings/:id/accept`, `POST /bookings/:id/reject` — manager decision on a pending request.
 - `PATCH /bookings/:id/status` — manager-only event status workflow.
 
 ### Payments
-- `POST /payments/initiate` — booking owner only; allowed after `Completed`; uses the stored total.
+- `POST /payments/initiate` — booking owner only; allowed after `Completed`.
 - `POST /payments/verify` — backend validation via SSLCommerz; customer owner or admin.
 - `POST /payments/sslcommerz/ipn` — gateway callback; returns a `verified` flag.
 - `GET /payments/transactions`, `GET /payments/transactions/:id` — role/ownership-scoped history.
@@ -73,26 +70,23 @@ All routes are prefixed with `/api/v1`.
 - `DELETE /reviews/:id` — review owner or admin.
 - `GET /analytics/customer`, `GET /analytics/manager`, `GET /analytics/admin` — role-scoped aggregation results.
 - `POST /ai/assistant` — customer-only grounded CaterPro Assistant.
-- `POST /contact` — public contact message.
-- `GET /contact` — admin-only inbox.
+- `POST /contact` — public contact message; `GET /contact` is admin-only.
 
-Authentication uses BetterAuth JWTs verified with `jose` against the configured JWKS endpoint. Roles and ownership are enforced in server middleware and services. `BETTER_AUTH_ISSUER`, `BETTER_AUTH_AUDIENCE`, and `BETTER_AUTH_JWKS_URL` must match the Next.js BetterAuth configuration. Application indexes are created by `ensureAppIndexes()`; BetterAuth-owned collections and their indexes remain managed by the MongoDB adapter.
+Authentication uses BetterAuth JWTs verified against the configured JWKS endpoint. `BETTER_AUTH_ISSUER`, `BETTER_AUTH_AUDIENCE`, and `BETTER_AUTH_JWKS_URL` must match the Next.js BetterAuth configuration. Application indexes are created by `ensureAppIndexes()`; BetterAuth-owned collections and their indexes remain managed by the MongoDB adapter.
 
 ## Local Setup
 1. Copy `.env.example` to `.env`.
-2. Keep `MONGODB_URI` local (`mongodb://127.0.0.1:27017` by default) and `MONGODB_DB_NAME=caterpro_local`.
-3. Install dependencies: `npm install`.
-4. Start development server: `npm run dev`.
-5. Typecheck and build: `npm run typecheck && npm run build`.
-6. Run tests: `npm test`.
-7. To create the initial admin, set `SEED_ADMIN_*` locally and run `npm run seed:admin`.
+2. Set `MONGODB_URI` and `MONGODB_DB_NAME` to a local development database, or use a remote connection string when required.
+3. Set `BETTER_AUTH_URL`, `BETTER_AUTH_JWKS_URL`, `BETTER_AUTH_ISSUER`, and `BETTER_AUTH_AUDIENCE` to match the client's BetterAuth configuration.
+4. Set `CLIENT_URL` to the allowed browser origin list; `PORT` and `NODE_ENV` control the local runtime.
+5. Install dependencies with `npm install`, then start the development server with `npm run dev`.
+6. Checks: `npm run typecheck`, `npm test`, `npm run build`.
+7. To create the initial admin, set `SEED_ADMIN_NAME`, `SEED_ADMIN_EMAIL`, and `SEED_ADMIN_PASSWORD` locally and run `npm run seed:admin`.
 
-`SSLCZ_*` and `GEMINI_API_KEY` may be left blank: payment initiation or assistant requests then return a clear `503` instead of exposing credentials. Tests use injected in-memory repositories and mocked services; they do not connect to MongoDB or insert fake database records.
+`SSLCZ_STORE_ID`, `SSLCZ_STORE_PASSWD`, `SSLCZ_IS_LIVE`, `GEMINI_API_KEY`, and `GEMINI_MODEL` may be left blank or defaulted: payment initiation or assistant requests then return a clear `503`. Tests use injected in-memory repositories and an injected environment; they do not connect to MongoDB, read the real `.env` file, or insert fake database records.
 
 ## Verification
-- `npm test`: 9 test files, 55 tests passed.
+- `npm test`: 11 test files, 62 tests passed.
 - `npm run typecheck`: passed.
 - `npm run build`: passed.
 - Lint: no `lint` script is configured.
-
-Out of scope for this phase: deployment, live URLs, Phase 5 frontend wiring/UI, PDF quotation, email notifications, wishlist, and event calendar UI.

@@ -1,0 +1,83 @@
+import { describe, expect, it, vi } from "vitest";
+
+// Keep the real .env file out of tests; parseEnv is always called with injected values.
+vi.mock("dotenv", () => ({ default: { config: () => ({ parsed: {} }) } }));
+
+import { parseEnv } from "../src/config/env.js";
+
+const validProdEnv = {
+  NODE_ENV: "production",
+  CLIENT_URL: "https://app.example.invalid/, https://admin.example.invalid",
+  SERVER_PUBLIC_URL: "https://api.example.invalid",
+  MONGODB_URI: "mongodb+srv://cluster.example.invalid/caterpro",
+  MONGODB_DB_NAME: "caterpro",
+  BETTER_AUTH_URL: "https://app.example.invalid",
+  BETTER_AUTH_JWKS_URL: "https://app.example.invalid/api/auth/jwks",
+  BETTER_AUTH_ISSUER: "https://app.example.invalid",
+  BETTER_AUTH_AUDIENCE: "https://app.example.invalid",
+};
+
+describe("Server environment validation", () => {
+  it("keeps development defaults when NODE_ENV is not production", () => {
+    const parsed = parseEnv({ NODE_ENV: "development" });
+    expect(parsed.port).toBe(5000);
+    expect(parsed.clientUrl).toBe("http://localhost:3000");
+    expect(parsed.serverPublicUrl).toBe("http://localhost:5000");
+    expect(parsed.mongodbUri).toBe("mongodb://127.0.0.1:27017");
+    expect(parsed.mongodbDbName).toBe("caterpro_local");
+    expect(parsed.betterAuthUrl).toBe("http://localhost:3000");
+    expect(parsed.betterAuthJwksUrl).toBe("http://localhost:3000/api/auth/jwks");
+  });
+
+  it("accepts a valid production environment and normalizes CLIENT_URL", () => {
+    const parsed = parseEnv(validProdEnv);
+    expect(parsed.nodeEnv).toBe("production");
+    expect(parsed.clientUrl).toBe("https://app.example.invalid,https://admin.example.invalid");
+    expect(parsed.serverPublicUrl).toBe("https://api.example.invalid");
+  });
+
+  it("fails in production when required variables are missing", () => {
+    expect(() => parseEnv({ NODE_ENV: "production" })).toThrowError(
+      /CLIENT_URL.*MONGODB_URI.*MONGODB_DB_NAME.*BETTER_AUTH_URL.*BETTER_AUTH_JWKS_URL.*BETTER_AUTH_ISSUER.*BETTER_AUTH_AUDIENCE.*SERVER_PUBLIC_URL/
+    );
+  });
+
+  it("fails in production when URLs point to localhost, 127.0.0.1, or 0.0.0.0", () => {
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        CLIENT_URL: "http://localhost:3000",
+        MONGODB_URI: "mongodb://127.0.0.1:27017/caterpro",
+        BETTER_AUTH_URL: "http://0.0.0.0:3000",
+      })
+    ).toThrowError(/CLIENT_URL.*MONGODB_URI.*BETTER_AUTH_URL/);
+  });
+
+  it("fails in production when SERVER_PUBLIC_URL is not an https origin", () => {
+    const invalidServerUrls = [
+      "http://api.example.invalid",
+      "https://localhost:5000",
+      "https://127.0.0.1:5000",
+      "https://0.0.0.0:5000",
+      "https://api.example.invalid/",
+      "https://api.example.invalid/api/v1",
+      "https://api.example.invalid?key=value",
+    ];
+
+    for (const serverPublicUrl of invalidServerUrls) {
+      expect(() => parseEnv({ ...validProdEnv, SERVER_PUBLIC_URL: serverPublicUrl })).toThrowError(
+        /SERVER_PUBLIC_URL/
+      );
+    }
+  });
+
+  it("rejects wildcard and empty entries in CLIENT_URL in production", () => {
+    expect(() =>
+      parseEnv({ ...validProdEnv, CLIENT_URL: "*" })
+    ).toThrowError(/CLIENT_URL/);
+
+    expect(() =>
+      parseEnv({ ...validProdEnv, CLIENT_URL: "https://app.example.invalid, ," })
+    ).toThrowError(/CLIENT_URL/);
+  });
+});
