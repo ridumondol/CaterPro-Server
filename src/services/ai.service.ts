@@ -77,6 +77,12 @@ export class GeminiGenerator implements AiGenerator {
       .join("\n")
       .trim();
 
+    if (response.status === 429) {
+      throw new AppError(429, "CaterPro Assistant is busy right now. Please try again in a moment.", "AI_RATE_LIMITED");
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new AppError(502, "CaterPro Assistant authentication failed", "AI_AUTH_ERROR");
+    }
     if (!response.ok || !text) {
       throw new AppError(502, "CaterPro Assistant could not generate a response", "AI_PROVIDER_ERROR");
     }
