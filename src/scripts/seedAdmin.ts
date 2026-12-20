@@ -32,7 +32,6 @@ async function seedAdmin(): Promise<void> {
 
   const adminName = parsed.data.SEED_ADMIN_NAME;
   const adminEmail = parsed.data.SEED_ADMIN_EMAIL.toLowerCase();
-  const hashedPassword = await hashPassword(parsed.data.SEED_ADMIN_PASSWORD);
 
   const db = await connectDatabase();
   await ensureAppIndexes(db);
@@ -43,6 +42,7 @@ async function seedAdmin(): Promise<void> {
   const existingUser = await users.findOne({ email: adminEmail });
 
   if (!existingUser) {
+    const hashedPassword = await hashPassword(parsed.data.SEED_ADMIN_PASSWORD);
     const userId = new ObjectId();
     await users.insertOne({
       _id: userId,
@@ -70,47 +70,9 @@ async function seedAdmin(): Promise<void> {
     return;
   }
 
-  await users.updateOne(
-    { _id: existingUser._id },
-    {
-      $set: {
-        name: adminName,
-        role: "admin",
-        isActive: true,
-        emailVerified: true,
-        updatedAt: now,
-      },
-    }
+  console.log(
+    "Admin account already exists. No existing account data or credentials were changed."
   );
-
-  const existingCredentialAccount = await accounts.findOne({
-    userId: existingUser._id,
-    providerId: "credential",
-  });
-
-  if (existingCredentialAccount) {
-    await accounts.updateOne(
-      { _id: existingCredentialAccount._id },
-      { $set: { password: hashedPassword, updatedAt: now } }
-    );
-  } else {
-    const accountId =
-      existingUser._id instanceof ObjectId
-        ? existingUser._id.toHexString()
-        : String(existingUser._id);
-
-    await accounts.insertOne({
-      _id: new ObjectId(),
-      accountId,
-      providerId: "credential",
-      userId: existingUser._id,
-      password: hashedPassword,
-      createdAt: now,
-      updatedAt: now,
-    });
-  }
-
-  console.log(`Synchronized admin privileges and credentials for ${adminEmail}`);
 }
 
 seedAdmin()
