@@ -36,6 +36,19 @@ describe("Server environment validation", () => {
     expect(parsed.serverPublicUrl).toBe("https://api.example.invalid");
   });
 
+  it("uses the production BetterAuth origin for JWKS, issuer and audience", () => {
+    const parsed = parseEnv({
+      ...validProdEnv,
+      BETTER_AUTH_JWKS_URL: "https://wrong.example.invalid/api/auth/jwks",
+      BETTER_AUTH_ISSUER: "https://wrong.example.invalid",
+      BETTER_AUTH_AUDIENCE: "https://wrong.example.invalid",
+    });
+
+    expect(parsed.betterAuthJwksUrl).toBe("https://app.example.invalid/api/auth/jwks");
+    expect(parsed.betterAuthIssuer).toBe("https://app.example.invalid");
+    expect(parsed.betterAuthAudience).toBe("https://app.example.invalid");
+  });
+
   it("fails in production when required variables are missing", () => {
     expect(() => parseEnv({ NODE_ENV: "production" })).toThrowError(
       /CLIENT_URL.*MONGODB_URI.*MONGODB_DB_NAME.*BETTER_AUTH_URL.*BETTER_AUTH_JWKS_URL.*BETTER_AUTH_ISSUER.*BETTER_AUTH_AUDIENCE.*SERVER_PUBLIC_URL/

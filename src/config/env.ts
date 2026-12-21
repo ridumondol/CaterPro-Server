@@ -192,9 +192,18 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     mongodbUri: parsed.MONGODB_URI,
     mongodbDbName: parsed.MONGODB_DB_NAME,
     betterAuthUrl: parsed.BETTER_AUTH_URL,
-    betterAuthJwksUrl: parsed.BETTER_AUTH_JWKS_URL,
-    betterAuthIssuer: parsed.BETTER_AUTH_ISSUER,
-    betterAuthAudience: parsed.BETTER_AUTH_AUDIENCE,
+    betterAuthJwksUrl:
+      parsed.NODE_ENV === "production"
+        ? `${parsed.BETTER_AUTH_URL.replace(/\/+$/, "")}/api/auth/jwks`
+        : parsed.BETTER_AUTH_JWKS_URL,
+    betterAuthIssuer:
+      parsed.NODE_ENV === "production"
+        ? parsed.BETTER_AUTH_URL.replace(/\/+$/, "")
+        : parsed.BETTER_AUTH_ISSUER,
+    betterAuthAudience:
+      parsed.NODE_ENV === "production"
+        ? parsed.BETTER_AUTH_URL.replace(/\/+$/, "")
+        : parsed.BETTER_AUTH_AUDIENCE,
     sslczStoreId: parsed.SSLCZ_STORE_ID,
     sslczStorePasswd: parsed.SSLCZ_STORE_PASSWD,
     sslczIsLive: parsed.SSLCZ_IS_LIVE,
