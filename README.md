@@ -59,7 +59,7 @@ All routes are prefixed with `/api/v1`.
 
 ### Payments
 - `POST /payments/initiate` — booking owner only; allowed after `Completed`.
-- `POST /payments/verify` — backend validation via SSLCommerz; customer owner or admin.
+- `POST /payments/verify` — customer owner only; backend validates the transaction with SSLCommerz.
 - `POST /payments/sslcommerz/ipn` — gateway callback; returns a `verified` flag.
 - `GET /payments/transactions`, `GET /payments/transactions/:id` — role/ownership-scoped history.
 - `PATCH /payments/transactions/:id/status` — intentionally always returns `403 MANUAL_PAYMENT_FORBIDDEN`.

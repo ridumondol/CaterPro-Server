@@ -58,7 +58,7 @@ async function seedAdmin(): Promise<void> {
 
     await accounts.insertOne({
       _id: new ObjectId(),
-      accountId: userId.toHexString(),
+      accountId: adminEmail,
       providerId: "credential",
       userId,
       password: hashedPassword,
