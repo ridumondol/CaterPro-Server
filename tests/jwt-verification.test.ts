@@ -99,6 +99,22 @@ describe("Express JWT verification with jose", () => {
     });
   });
 
+  it("passes the verified email when resolving a user by ID fallback", async () => {
+    let resolvedEmail: string | undefined;
+    const app = makeApp(async (_id, email) => {
+      resolvedEmail = email;
+      return makeUser("admin");
+    });
+    const token = await signTestJwt();
+
+    const res = await request(app)
+      .get("/api/v1/auth/admin-zone")
+      .set("Authorization", `Bearer ${token}`);
+
+    expect(res.status).toBe(200);
+    expect(resolvedEmail).toBe("test@caterpro.com");
+  });
+
   it("rejects missing, invalid, expired, wrong-issuer and wrong-audience tokens", async () => {
     const app = makeApp(async () => makeUser("customer"));
     const expired = await signTestJwt({

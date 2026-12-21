@@ -117,7 +117,7 @@ export function createAuthRouter(deps: AuthRouterDeps = {}) {
       if (!req.user) {
         throw new AppError(401, "Authentication required", "UNAUTHORIZED");
       }
-      const user = await findUserById(req.user.id);
+      const user = await findUserById(req.user.id, req.user.email);
       if (!user) {
         throw new AppError(404, "User account not found", "USER_NOT_FOUND");
       }

@@ -10,7 +10,10 @@ import type {
 } from "../types/auth.types.js";
 import { AppError } from "../utils/AppError.js";
 
-export type FindUserByIdFn = (userId: string) => Promise<UserDocument | null>;
+export type FindUserByIdFn = (
+  userId: string,
+  email?: string
+) => Promise<UserDocument | null>;
 
 export interface AuthMiddlewareOptions {
   jwks?: JWTVerifyGetKey;
@@ -21,14 +24,20 @@ export interface AuthMiddlewareOptions {
 }
 
 export async function defaultFindUserById(
-  userId: string
+  userId: string,
+  email?: string
 ): Promise<UserDocument | null> {
   const { users } = getCollections();
   const filters: Array<Record<string, unknown>> = [{ _id: userId }];
   if (ObjectId.isValid(userId)) {
     filters.unshift({ _id: new ObjectId(userId) });
   }
-  return users.findOne({ $or: filters } as Record<string, unknown>);
+  const dbUser = await users.findOne({ $or: filters } as Record<string, unknown>);
+  if (dbUser) return dbUser;
+  if (email) {
+    return users.findOne({ email: email.toLowerCase() });
+  }
+  return null;
 }
 
 function normalizeUserRole(role: unknown): UserRole {
@@ -98,7 +107,9 @@ export function createAuthMiddleware(options: AuthMiddlewareOptions = {}) {
         );
       }
 
-      const dbUser = await findUserById(userId);
+      const payloadEmail =
+        typeof payload.email === "string" ? payload.email : undefined;
+      const dbUser = await findUserById(userId, payloadEmail);
       if (!dbUser) {
         throw new AppError(
           401,
