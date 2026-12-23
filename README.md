@@ -4,7 +4,7 @@
 CaterPro is a catering service management platform connecting customers with catering businesses. This repository is the Express.js + TypeScript REST API implementing catalogue management, server-side booking pricing, pay-after-completion payments, reviews, role-scoped analytics, contact messages, and the CaterPro Assistant.
 
 ## Live URL
-TBD after deployment
+https://caterpro-server.onrender.com
 
 ## Key Features
 - BetterAuth JWT/JWKS verification with `jose`; roles are `customer`, `manager`, and `admin`.
@@ -29,7 +29,7 @@ TBD after deployment
 All routes are prefixed with `/api/v1`.
 
 ### Health and authentication
-- `GET /health` — public service health check.
+- `GET /api/v1/health` — public service health check.
 - `GET /auth/me` — authenticated user profile.
 - `GET /auth/customer-zone`, `GET /auth/manager-zone`, `GET /auth/admin-zone` — role-scoped checks.
 - `GET /auth/ownership-check/:ownerId` — owner or admin.
@@ -88,7 +88,7 @@ Authentication uses BetterAuth JWTs verified against the configured JWKS endpoin
 `SSLCZ_STORE_ID`, `SSLCZ_STORE_PASSWD`, and `SSLCZ_IS_LIVE` are the canonical SSLCommerz settings. Use `SSLCZ_IS_LIVE=false` for sandbox credentials or `true` for live credentials; production requires the mode to be explicit whenever credentials are configured. `SSLCZ_STORE_PASSWORD` is not read. Missing credentials leave payment initiation unavailable with a clear `503`. `GEMINI_API_KEY` and `GEMINI_MODEL` may be left blank or defaulted. Most tests use injected in-memory repositories and environments. The MongoDB transaction integration tests use a disposable in-memory replica set and do not connect to the configured production URI.
 
 ## Verification
-- `npm test`: 15 test files, 157 tests passed, including 9 isolated MongoDB integration tests.
+- `npm test`: 15 test files, 159 tests passed, including isolated MongoDB integration tests.
 - `npm run typecheck`: passed.
 - `npm run build`: passed.
 - Lint: no `lint` script is configured.
