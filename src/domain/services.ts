@@ -44,6 +44,7 @@ export interface PaymentGateway {
   initiate(input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult>;
   validate(valId: string): Promise<PaymentGatewayValidation>;
   queryTransaction(transactionId: string): Promise<PaymentGatewayTransaction | null>;
+  baseUrl(): string;
 }
 
 export interface PaymentInitiationResult {

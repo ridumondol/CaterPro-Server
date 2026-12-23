@@ -8,9 +8,25 @@ const LOCAL_MONGODB_DB_NAME = "caterpro_local";
 const LOCAL_SERVER_PUBLIC_URL = "http://localhost:5000";
 const DISALLOWED_PROD_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1"]);
 
-function isLocalHost(hostname: string): boolean {
-  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return DISALLOWED_PROD_HOSTS.has(normalized);
+export function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (DISALLOWED_PROD_HOSTS.has(normalized) || normalized === "::" || normalized === "localhost.localdomain" || normalized.endsWith(".localhost")) return true;
+  const octets = normalized.split(".");
+  if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
+    const first = Number(octets[0]);
+    if (first === 127 || first === 0) return true;
+  }
+  if (normalized.includes(":")) {
+    if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") return true;
+    const mapped = normalized.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped && isLoopbackHost(mapped[1])) return true;
+    const hexMapped = normalized.match(/^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMapped) {
+      const firstOctet = Number.parseInt(hexMapped[1], 16) >> 8;
+      if (firstOctet === 127 || firstOctet === 0) return true;
+    }
+  }
+  return false;
 }
 
 function isValidMongoUri(uri: string): boolean {
@@ -48,7 +64,7 @@ function isValidServerPublicUrl(value: string): boolean {
   try {
     const url = new URL(trimmed);
     if (url.protocol !== "https:") return false;
-    if (isLocalHost(url.hostname)) return false;
+    if (isLoopbackHost(url.hostname)) return false;
     if (url.username || url.password) return false;
     if (url.pathname !== "/" || url.search || url.hash) return false;
     return true;
@@ -73,7 +89,7 @@ function validateClientUrl(raw: string, isProd: boolean): boolean {
     if (!trimmed || trimmed === "*") return false;
     const url = isAbsoluteHttpUrl(trimmed);
     if (!url) return false;
-    if (isProd && isLocalHost(url.hostname)) return false;
+    if (isProd && isLoopbackHost(url.hostname)) return false;
   }
   return true;
 }
@@ -114,6 +130,7 @@ const devEnvSchema = z.object({
     .string()
     .optional()
     .transform((v) => v === "true"),
+  STRIPE_SECRET_KEY: z.string().default(""),
   GEMINI_API_KEY: z.string().default(""),
   GEMINI_MODEL: z.string().default("gemini-2.5-flash"),
   SEED_ADMIN_NAME: z.string().default("CaterPro Admin"),
@@ -138,7 +155,7 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     } else {
       try {
         const parsedMongo = new URL(mongoUri);
-        if (isLocalHost(parsedMongo.hostname)) {
+        if (isLoopbackHost(parsedMongo.hostname)) {
           failing.push("MONGODB_URI");
         }
       } catch {
@@ -148,6 +165,8 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
 
     const mongoDbName = rawEnv.MONGODB_DB_NAME?.trim() ?? "";
     if (!mongoDbName) {
+      failing.push("MONGODB_DB_NAME");
+    } else if (mongoDbName !== "caterpro") {
       failing.push("MONGODB_DB_NAME");
     }
 
@@ -161,7 +180,7 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     for (const key of requiredProdUrls) {
       const value = rawEnv[key]?.trim() ?? "";
       const url = isAbsoluteHttpUrl(value);
-      if (!url || isLocalHost(url.hostname)) {
+      if (!url || isLoopbackHost(url.hostname)) {
         failing.push(key);
       }
     }

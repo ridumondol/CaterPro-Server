@@ -7,3 +7,31 @@ dist/
 .env*.local
 *.log
 coverage/
+
+# Local database backups and generated database files
+*.dump
+*.bson
+*.bson.gz
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.wal
+*.shm
+/backups/
+/backup/
+/data/
+
+# Local category migration and rollback artifacts
+*.manifest
+*.manifest.*
+*.journal
+*.journal.*
+*.migration-tmp
+*.migration-tmp.*
+*.rollback-tmp
+*.rollback-tmp.*
+*.migration-backup
+*.migration-backup.*
+*.rollback-backup
+*.rollback-backup.*

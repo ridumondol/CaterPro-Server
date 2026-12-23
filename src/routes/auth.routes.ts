@@ -4,6 +4,7 @@ import { z } from "zod";
 import { getCollections } from "../config/db.js";
 import {
   defaultFindUserById,
+  defaultFindUserById as findUserByIdAlias,
   verifyAuth as defaultVerifyAuth,
   type FindUserByIdFn,
 } from "../middleware/auth.middleware.js";
@@ -11,6 +12,7 @@ import { requireOwnership, requireRole } from "../middleware/rbac.middleware.js"
 import type { AuthenticatedRequest, UserDocument } from "../types/auth.types.js";
 import { AppError } from "../utils/AppError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import { hashPassword, verifyPassword } from "../utils/password.js";
 
 const PRIVILEGED_USER_FIELDS = new Set([
   "role",
@@ -37,6 +39,18 @@ const updateProfileSchema = z
       })
       .strict()
       .optional(),
+  })
+  .strict();
+
+const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().trim().min(1, "Current password is required"),
+    newPassword: z
+      .string()
+      .trim()
+      .min(6, "New password must be at least 6 characters")
+      .regex(/[a-z]/, "New password must contain at least one lowercase letter")
+      .regex(/[A-Z]/, "New password must contain at least one uppercase letter"),
   })
   .strict();
 
@@ -239,6 +253,81 @@ export function createUserRouter(deps: AuthRouterDeps = {}) {
         success: true,
         message: "Profile updated successfully",
         data: serializeUserProfile(updated),
+      });
+    })
+  );
+
+  router.patch(
+    "/password-change",
+    authGuard,
+    asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+      if (!req.user) {
+        throw new AppError(401, "Authentication required", "UNAUTHORIZED");
+      }
+
+      const rawBody = req.body as Record<string, unknown> | undefined;
+      if (rawBody && typeof rawBody === "object") {
+        for (const key of Object.keys(rawBody)) {
+          if (PRIVILEGED_USER_FIELDS.has(key)) {
+            throw new AppError(
+              403,
+              `Users are not allowed to modify restricted field '${key}'`,
+              "FORBIDDEN_FIELD_UPDATE"
+            );
+          }
+        }
+      }
+
+      const parsed = changePasswordSchema.safeParse(rawBody ?? {});
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          parsed.error.issues[0]?.message || "Invalid password change payload",
+          "VALIDATION_ERROR",
+          parsed.error.issues
+        );
+      }
+
+      const { currentPassword, newPassword } = parsed.data;
+
+      const { users, accounts } = getCollections();
+
+      const account = await accounts.findOne({
+        userId: req.user.id,
+        providerId: "credential",
+      });
+
+      if (!account) {
+        throw new AppError(404, "User account not found", "USER_NOT_FOUND");
+      }
+
+      // Verify current password
+      const storedHash = account.password as string | undefined;
+      if (!storedHash) {
+        throw new AppError(400, "User has no password set", "NO_PASSWORD");
+      }
+
+      const isValid = await verifyPassword(storedHash, currentPassword);
+      if (!isValid) {
+        throw new AppError(400, "Current password is incorrect", "INVALID_CURRENT_PASSWORD");
+      }
+
+      // Hash new password
+      const newHash = await hashPassword(newPassword);
+
+      // Update the account's password hash
+      await accounts.updateOne(
+        { userId: req.user.id, providerId: "credential" },
+        { $set: { password: newHash, updatedAt: new Date() } }
+      );
+
+      // Revoke other active sessions after password change
+      // @todo: Implement session revocation if needed
+
+      res.status(200).json({
+        success: true,
+        message: "Password changed successfully.",
+        data: { updatedAt: new Date() },
       });
     })
   );

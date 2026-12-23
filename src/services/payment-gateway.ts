@@ -18,7 +18,7 @@ export class SslCommerzGateway implements PaymentGateway {
     return Boolean(env.sslczStoreId && env.sslczStorePasswd);
   }
 
-  private baseUrl(): string {
+  baseUrl(): string {
     return env.sslczIsLive
       ? "https://securepay.sslcommerz.com"
       : "https://sandbox.sslcommerz.com";
@@ -38,8 +38,8 @@ export class SslCommerzGateway implements PaymentGateway {
     this.assertConfigured();
 
     const body = new URLSearchParams({
-      store_id: env.sslczStoreId,
-      store_passwd: env.sslczStorePasswd,
+      store_id: env.sslczStoreId!,
+      store_passwd: env.sslczStorePasswd!,
       total_amount: input.amount.toFixed(2),
       currency: "BDT",
       tran_id: input.transactionId,
@@ -90,8 +90,8 @@ export class SslCommerzGateway implements PaymentGateway {
 
     const url = new URL(`${this.baseUrl()}/validator/api/merchantTransIDvalidationAPI.php`);
     url.searchParams.set("tran_id", transactionId);
-    url.searchParams.set("store_id", env.sslczStoreId);
-    url.searchParams.set("store_passwd", env.sslczStorePasswd);
+    url.searchParams.set("store_id", env.sslczStoreId!);
+    url.searchParams.set("store_passwd", env.sslczStorePasswd!);
     url.searchParams.set("format", "json");
 
     let response: Response;
@@ -128,8 +128,8 @@ export class SslCommerzGateway implements PaymentGateway {
 
     const url = new URL(`${this.baseUrl()}/validator/api/validationserverAPI.php`);
     url.searchParams.set("val_id", valId);
-    url.searchParams.set("store_id", env.sslczStoreId);
-    url.searchParams.set("store_passwd", env.sslczStorePasswd);
+    url.searchParams.set("store_id", env.sslczStoreId!);
+    url.searchParams.set("store_passwd", env.sslczStorePasswd!);
     url.searchParams.set("format", "json");
 
     let response: Response;

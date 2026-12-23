@@ -121,6 +121,7 @@ export interface TransactionRepository {
   markPaid(id: string, valId: string): Promise<TransactionDocument | null>;
   markFailed(id: string, reason: string): Promise<TransactionDocument | null>;
   list(query: TransactionQueryInput & { customerId?: string; managerId?: string }): Promise<Paginated<TransactionDocument>>;
+  findByBookingId(bookingId: string, status?: "Pending" | "Paid" | "Failed"): Promise<TransactionDocument | null>;
 }
 
 export interface ReviewRepository {

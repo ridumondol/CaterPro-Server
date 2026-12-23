@@ -146,6 +146,7 @@ export const bookingQuerySchema = pageQuerySchema.extend({
 export const initiatePaymentSchema = z
   .object({
     bookingId: z.string().trim().min(1),
+    gateway: z.enum(["stripe", "sslcommerz"]).default("sslcommerz"),
   })
   .strict();
 

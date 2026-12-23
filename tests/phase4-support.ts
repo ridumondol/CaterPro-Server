@@ -559,6 +559,7 @@ export class FakeGateway implements PaymentGateway {
   queryResult: PaymentGatewayTransaction | null = null;
   queryError: Error | null = null;
   lastInitiation: PaymentGatewayInitiation | null = null;
+  paymentMethod: "Stripe" | "SSLCommerz" = "SSLCommerz";
   initiate = vi.fn(async (input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult> => {
     this.lastInitiation = input;
     if (this.failInitiation) {
@@ -594,6 +595,10 @@ export class FakeGateway implements PaymentGateway {
 
   isConfigured(): boolean {
     return this.configured;
+  }
+
+  baseUrl(): string {
+    return "https://pay.test";
   }
 }
 

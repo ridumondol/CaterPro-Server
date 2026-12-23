@@ -136,7 +136,7 @@ export interface TransactionDocument {
   managerId: string;
   amount: number;
   currency: "BDT";
-  paymentMethod: "SSLCommerz";
+  paymentMethod: "Stripe" | "SSLCommerz";
   status: TransactionStatus;
   gatewaySessionKey?: string | null;
   gatewayUrl?: string | null;

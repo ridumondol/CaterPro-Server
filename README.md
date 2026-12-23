@@ -87,7 +87,24 @@ Authentication uses BetterAuth JWTs verified against the configured JWKS endpoin
 `SSLCZ_STORE_ID`, `SSLCZ_STORE_PASSWD`, `SSLCZ_IS_LIVE`, `GEMINI_API_KEY`, and `GEMINI_MODEL` may be left blank or defaulted: payment initiation or assistant requests then return a clear `503`. Tests use injected in-memory repositories and an injected environment; they do not connect to MongoDB, read the real `.env` file, or insert fake database records.
 
 ## Verification
-- `npm test`: 11 test files, 83 tests passed.
+- `npm test`: 12 test files, 124 tests passed.
 - `npm run typecheck`: passed.
 - `npm run build`: passed.
 - Lint: no `lint` script is configured.
+
+## Category migration manifest storage
+
+The category migration requires `CATERPRO_SOURCE_DB_NAME=caterpro_local`; missing, empty, `caterpro`, and other names are rejected before database connection. Its target remains `caterpro`, and the validated source name is the one written to the manifest. Before dry-run or execution, the source must contain exactly five category documents. Each must have a valid ObjectId, a valid category name and slug, and unique normalized IDs, names, and slugs. The read-only dry-run prints the five selected IDs, names, and slugs; fewer or more than five, invalid fields, or duplicates stop the process. Extra documents are never removed or modified.
+
+The category migration stores rollback manifests at `CATERPRO_MIGRATION_MANIFEST_PATH` and keeps an append-only write-ahead journal beside it at `<manifest path>.journal`. Render's ordinary filesystem is ephemeral, so neither file is suitable for production rollback records. Configure both on explicitly provisioned durable storage (for example, an attached persistent disk) and set `CATERPRO_MIGRATION_MANIFEST_DURABLE=YES` before execution. This opt-in is an operator assertion; the program checks write access but cannot prove that storage is persistent. Persistence and backup are not verified by this repository.
+
+Before every category insert, the migration appends and syncs a checksummed intent record. If intent persistence fails, that insert is not attempted. After insertion, it appends a confirmed record with the inserted ID. The journal is never rewritten; interrupted operations remain pending and block a duplicate operation for that source category. The manifest remains a convenience rollback index; the journal is the recovery record if manifest persistence fails.
+
+Recovery procedure:
+
+1. Stop category migration attempts and inspect the durable journal and its latest entries.
+2. Run `npm run migrate:categories -- --reconcile` with the required durable manifest settings. This reads the target categories and prints `target-matches-intent`, `target-absent`, or `target-conflict`; every result requires operator review. It does not modify MongoDB or the journal.
+3. After reviewing an exact matching target, explicitly resolve it with `npm run migrate:categories -- --resolve-intent <operationId> --resolution confirmed` and `CATERPRO_CONFIRM_CATEGORY_JOURNAL_RESOLUTION=YES`. For an absent target, the reviewed resolution may be `abandoned`, which leaves history intact and permits a later migration attempt. Conflicting documents cannot be confirmed or abandoned by this command; investigate them manually and retain the unresolved intent until the conflict is understood.
+4. Rerun only after pending intents have been reviewed. Rollback requires its separate explicit confirmation, validates the manifest and journal identities, and checks category `_id`, `name`, and `slug` before deletion. Package records store the category reference in `categoryId`; rollback checks `packages.categoryId` for every candidate and refuses all deletion if references exist, reporting only affected category IDs. It never edits package references.
+
+Before any future production migration or rollback, the operator must take a verified backup of the target database and complete a restore test using the organization's approved backup process. Keep the backup isolated and retain its restore evidence. This repository does not create, verify, or restore backups, and no backup or restore operation has been performed as part of this work.

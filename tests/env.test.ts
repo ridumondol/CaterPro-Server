@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 // Keep the real .env file out of tests; parseEnv is always called with injected values.
 vi.mock("dotenv", () => ({ default: { config: () => ({ parsed: {} }) } }));
 
-import { parseEnv } from "../src/config/env.js";
+import { isLoopbackHost, parseEnv } from "../src/config/env.js";
 
 const validProdEnv = {
   NODE_ENV: "production",
@@ -55,6 +55,15 @@ describe("Server environment validation", () => {
     );
   });
 
+  it("rejects a non-canonical MongoDB database name in production", () => {
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        MONGODB_DB_NAME: "caterpro_local",
+      })
+    ).toThrowError(/MONGODB_DB_NAME/);
+  });
+
   it("fails in production when URLs point to localhost, 127.0.0.1, or 0.0.0.0", () => {
     expect(() =>
       parseEnv({
@@ -64,6 +73,14 @@ describe("Server environment validation", () => {
         BETTER_AUTH_URL: "http://0.0.0.0:3000",
       })
     ).toThrowError(/CLIENT_URL.*MONGODB_URI.*BETTER_AUTH_URL/);
+  });
+
+  it("rejects loopback MongoDB destinations in production and accepts remote hosts", () => {
+    expect(isLoopbackHost("cluster.example.invalid")).toBe(false);
+    for (const hostname of ["localhost", "db.localhost", "127.0.0.1", "127.20.30.40", "0.0.0.0", "::", "::1", "[::1]", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "::ffff:7f00:1"]) {
+      expect(isLoopbackHost(hostname)).toBe(true);
+      expect(() => parseEnv({ ...validProdEnv, MONGODB_URI: `mongodb://${hostname.includes(":") ? `[${hostname.replace(/^\[|\]$/g, "")}]` : hostname}:27017/caterpro` })).toThrow(/MONGODB_URI/);
+    }
   });
 
   it("fails in production when SERVER_PUBLIC_URL is not an https origin", () => {

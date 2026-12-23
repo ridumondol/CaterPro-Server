@@ -1,6 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { ObjectId, type Filter, type Sort } from "mongodb";
-import { getCollections } from "../config/db.js";
+import {
+  ClientSession,
+  Db,
+  ObjectId,
+  type Filter,
+  type Sort,
+} from "mongodb";
+import { getCollections, getDb, startSession } from "../config/db.js";
 import type {
   AdminUserQuery,
   BookingQuery,
@@ -74,6 +80,52 @@ function normalizeMenu(items: MenuItemDocument[]): MenuItemDocument[] {
 
 function paginated<T>(items: T[], total: number, page: number, limit: number): Paginated<T> {
   return { items, total, page, limit };
+}
+
+const CATEGORY_LOCK_PREFIX = "category-rollback:";
+
+/**
+ * Acquires an advisory mutex on a category using a unique insert.
+ * Shared with `executeRollback` so package creation and category rollback
+ * cannot proceed simultaneously for the same category.
+ *
+ * The lock insert and release must occur inside the same ClientSession
+ * used by `executeRollback`'s transaction so that a process crash or
+ * transaction abort automatically rolls back the lock document.
+ *
+ * Returns a releasable lock, or null if another operation already holds it.
+ */
+async function acquireCategoryLock(
+  categoryId: string,
+  session: ClientSession,
+  db?: Db,
+): Promise<{ release: () => Promise<void> } | null> {
+  const dbToUse = db ?? getDb();
+  const lockCollection = dbToUse.collection<AnyRecord>("migration_locks");
+  const lockId = `${CATEGORY_LOCK_PREFIX}${categoryId}`;
+  try {
+    await lockCollection.insertOne(
+      {
+        _id: lockId,
+        categoryId,
+        lockedAt: new Date().toISOString(),
+        ttlSeconds: 30,
+      } as unknown as AnyRecord,
+      { session },
+    );
+    return {
+      release: async () => {
+        await lockCollection.deleteOne(
+          { _id: lockId } as unknown as AnyRecord,
+          { session },
+        );
+      },
+    };
+  } catch (error: unknown) {
+    const mongoError = error as { code?: number };
+    if (mongoError.code === 11000) return null;
+    throw error;
+  }
 }
 
 export class MongoUserRepository implements UserRepository {
@@ -314,33 +366,63 @@ export class MongoPackageRepository implements PackageRepository {
     category: CategoryDocument;
     fields: import("../domain/schemas.js").CreatePackageInput;
     menuItems: MenuItemDocument[];
-  }): Promise<PackageDocument> {
-    const { packages } = getCollections();
-    const now = new Date();
-    const doc: PackageDocument = {
-      _id: new ObjectId(),
-      managerId: input.manager.id,
-      manager: input.manager,
-      categoryId: String(input.category._id),
-      categoryName: input.category.name,
-      categorySlug: input.category.slug,
-      name: input.fields.name,
-      description: input.fields.description,
-      image: input.fields.image ?? null,
-      images: input.fields.additionalImages ?? [],
-      pricePerPerson: input.fields.pricePerPerson,
-      minimumGuests: input.fields.minimumGuests,
-      menuItems: normalizeMenu(input.menuItems),
-      additionalInformation: input.fields.additionalInformation ?? "",
-      isAvailable: input.fields.isAvailable,
-      isActive: true,
-      isArchived: false,
-      isFeatured: input.fields.isFeatured,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await packages.insertOne(doc as unknown as AnyRecord);
-    return doc;
+  }, session?: ClientSession, db?: Db): Promise<PackageDocument> {
+    const { packages } = getCollections(db);
+    const sessionToUse = session ?? (await startSession());
+    try {
+      return await sessionToUse.withTransaction(async () => {
+        // Write coordination: acquire an advisory lock on the category before
+        // creating a package that references it. This mutex is shared with
+        // category rollback (executeRollback), so a package cannot be created
+        // for a category that is concurrently being rolled back. The lock is
+        // acquired inside the same transaction as the package insert, so a
+        // transaction abort or process crash automatically rolls back the
+        // lock document — no stale locks remain.
+        const lock = await acquireCategoryLock(String(input.category._id), sessionToUse, db);
+        if (!lock) {
+          throw new AppError(409, "Category is locked by a concurrent rollback; cannot create package", "CATEGORY_LOCKED_FOR_ROLLBACK");
+        }
+        try {
+          const now = new Date();
+          const doc: PackageDocument = {
+            _id: new ObjectId(),
+            managerId: input.manager.id,
+            manager: input.manager,
+            categoryId: String(input.category._id),
+            categoryName: input.category.name,
+            categorySlug: input.category.slug,
+            name: input.fields.name,
+            description: input.fields.description,
+            image: input.fields.image ?? null,
+            images: input.fields.additionalImages ?? [],
+            pricePerPerson: input.fields.pricePerPerson,
+            minimumGuests: input.fields.minimumGuests,
+            menuItems: normalizeMenu(input.menuItems),
+            additionalInformation: input.fields.additionalInformation ?? "",
+            isAvailable: input.fields.isAvailable,
+            isActive: true,
+            isArchived: false,
+            isFeatured: input.fields.isFeatured,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await packages.insertOne(doc as unknown as AnyRecord, { session: sessionToUse });
+          return doc;
+        } finally {
+          // Release the lock inside the transaction before commit. If the
+          // transaction commits, the lock deletion is committed atomically
+          // with the package insert. If the transaction aborts (including
+          // due to lock release failure), the lock insert is rolled back.
+          await lock.release();
+        }
+      });
+    } finally {
+      // Only end the session if we created it ourselves. If a caller
+      // supplied a session, they own its lifecycle.
+      if (!session) {
+        await sessionToUse.endSession().catch(() => undefined);
+      }
+    }
   }
 
   async update(id: string, input: {
@@ -541,6 +623,15 @@ export class MongoTransactionRepository implements TransactionRepository {
     const { transactions } = getCollections();
     return asDoc<TransactionDocument>(
       await transactions.findOne({ bookingId, status: "Pending" }, { sort: { createdAt: -1 } })
+    );
+  }
+
+  async findByBookingId(bookingId: string, status?: "Pending" | "Paid" | "Failed"): Promise<TransactionDocument | null> {
+    const { transactions } = getCollections();
+    const filters: AnyRecord[] = [{ bookingId }];
+    if (status) filters.push({ status });
+    return asDoc<TransactionDocument>(
+      await transactions.findOne({ $and: filters } as Filter<AnyRecord>)
     );
   }
 

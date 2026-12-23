@@ -150,9 +150,9 @@ describe("Phase 4 pay-after-completion initiation", () => {
       const encodedId = encodeURIComponent(transactionId);
       expect(input).toMatchObject({
         ipnUrl: "https://api.example.invalid/api/v1/payments/sslcommerz/ipn",
-        successUrl: `https://app.example.invalid/api/payments/return?payment=success&tran_id=${encodedId}`,
-        failUrl: `https://app.example.invalid/api/payments/return?payment=failed&tran_id=${encodedId}`,
-        cancelUrl: `https://app.example.invalid/api/payments/return?payment=cancelled&tran_id=${encodedId}`,
+        successUrl: "https://app.example.invalid/payments/success?bookingId=booking-completed",
+        failUrl: "https://app.example.invalid/payments/failure?bookingId=booking-completed",
+        cancelUrl: "https://app.example.invalid/payments/cancel?bookingId=booking-completed",
       });
     } finally {
       Object.assign(env, original);
@@ -208,7 +208,7 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
 
     const reinitiate = await initiate(ctx.app);
     expect(reinitiate.status).toBe(409);
-    expect(reinitiate.body.code).toBe("DUPLICATE_PAYMENT");
+    expect(reinitiate.body.code).toBe("ALREADY_PAID");
   });
 
   it("rejects invalid gateway validation and amount mismatches", async () => {
@@ -613,6 +613,36 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
     expect(res.body.code).toBe("IPN_VERIFICATION_FAILED");
     expect(ctx.store.transactions[0].status).toBe("Pending");
     expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("rejects IPN with mismatched gateway transaction ID", async () => {
+    const ctx = await paidFlow();
+    ctx.gateway.validationTransactionIdOverride = "TX-MISMATCHED";
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-MISMATCHED", status: "VALID" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("IPN_VERIFICATION_FAILED");
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+    expect(ctx.gateway.validate).toHaveBeenCalledWith("VAL-MISMATCHED");
+  });
+
+  it("returns 4xx when IPN has status FAILED and gateway validation is invalid", async () => {
+    const ctx = await paidFlow();
+    ctx.gateway.validationStatusOverride = "INVALID";
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-FAILED", status: "FAILED" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("IPN_VERIFICATION_FAILED");
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+    expect(ctx.gateway.validate).toHaveBeenCalledWith("VAL-FAILED");
   });
 
   it("returns 400 for a malformed body and logs no body or test-only secret", async () => {

@@ -1,4 +1,5 @@
 import {
+  ClientSession,
   Collection,
   Db,
   IndexDescription,
@@ -27,6 +28,17 @@ export const APP_COLLECTIONS = {
 
 let mongoClient: MongoClient | null = null;
 let database: Db | null = null;
+
+export function getMongoClient(): MongoClient {
+  if (!mongoClient) {
+    throw new Error("Database client not initialized. Call connectDatabase() first.");
+  }
+  return mongoClient;
+}
+
+export async function startSession(): Promise<ClientSession> {
+  return getMongoClient().startSession();
+}
 
 export async function connectDatabase(): Promise<Db> {
   if (database && mongoClient) {

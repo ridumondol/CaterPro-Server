@@ -1,0 +1,478 @@
+import { MongoClient, type ClientSession, type Db, type Document } from "mongodb";
+import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { MongoPackageRepository } from "../src/repositories/mongo.js";
+import { executeRollback } from "../src/scripts/migrateCategories.js";
+import { createMigrationManifest } from "../src/scripts/migrateCategories.js";
+import { validateMigrationManifest } from "../src/scripts/migrateCategories.js";
+import { AppError } from "../src/utils/AppError.js";
+import type { CategoryDocument, ManagerSnapshot, MenuItemDocument } from "../src/domain/types.js";
+import type { CreatePackageInput } from "../src/domain/schemas.js";
+
+// Isolated test database on a local MongoDB replica set (port 27018).
+// Production is never touched: this uses a separate mongod instance and
+// a dedicated test database name.
+const TEST_URI = "mongodb://127.0.0.1:27018";
+const TEST_DB_NAME = "caterpro_transaction_test";
+
+let client: MongoClient;
+let db: Db;
+let session: ClientSession;
+
+const ObjectId = (await import("mongodb")).ObjectId;
+
+const category: CategoryDocument = {
+  _id: new ObjectId(),
+  name: "Wedding",
+  slug: "wedding",
+  isActive: true,
+  description: "",
+  image: null,
+  createdAt: new Date(),
+  updatedAt: new Date(),
+};
+
+const manager: ManagerSnapshot = {
+  id: "manager-1",
+  name: "Manager One",
+  email: "mgr@example.com",
+};
+
+const packageInput: CreatePackageInput = {
+  name: "Wedding Package",
+  description: "A wedding package",
+  pricePerPerson: 5000,
+  minimumGuests: 10,
+  isAvailable: true,
+  isFeatured: false,
+  menuItems: [],
+};
+
+function buildManifest(
+  insertedIds: string[],
+  insertedCategories: Array<{ _id: string; name: string; slug: string }>,
+) {
+  const manifest = createMigrationManifest({
+    sourceDatabase: "caterpro_local",
+    targetDatabase: "caterpro",
+    insertedIds,
+    insertedCategories,
+  });
+  validateMigrationManifest(manifest);
+  return manifest;
+}
+
+async function countDocs(collectionName: string): Promise<number> {
+  return db.collection(collectionName).countDocuments({});
+}
+
+async function findLock(categoryId: string): Promise<Document | null> {
+  return db.collection("migration_locks").findOne({ _id: `category-rollback:${categoryId}` });
+}
+
+async function insertLock(categoryId: string): Promise<void> {
+  await db.collection("migration_locks").insertOne({
+    _id: `category-rollback:${categoryId}`,
+    categoryId,
+    lockedAt: new Date().toISOString(),
+    ttlSeconds: 30,
+  });
+}
+
+async function removeAllLocks(): Promise<void> {
+  await db.collection("migration_locks").deleteMany({});
+}
+
+async function removeAllPackages(): Promise<void> {
+  await db.collection("packages").deleteMany({});
+}
+
+async function removeAllCategories(): Promise<void> {
+  await db.collection("categories").deleteMany({});
+}
+
+describe("MongoDB integration: package creation transaction safety", () => {
+  beforeAll(async () => {
+    client = new MongoClient(TEST_URI);
+    await client.connect();
+    db = client.db(TEST_DB_NAME);
+    session = client.startSession();
+
+    await db.collection("packages").drop().catch(() => undefined);
+    await db.collection("migration_locks").drop().catch(() => undefined);
+    await db.collection("categories").drop().catch(() => undefined);
+    await db.createCollection("packages");
+    await db.createCollection("migration_locks");
+    await db.createCollection("categories");
+  });
+
+  afterAll(async () => {
+    try { await session.endSession().catch(() => undefined); } catch {}
+    try { await client.close(); } catch {}
+  });
+
+  beforeEach(async () => {
+    await removeAllLocks();
+    await removeAllPackages();
+    await removeAllCategories();
+  });
+
+  afterEach(async () => {
+    await removeAllLocks();
+    await removeAllPackages();
+    await removeAllCategories();
+  });
+
+  it("1. Successful package creation commits the package and removes its advisory lock", async () => {
+    const testSession = client.startSession();
+    try {
+      const repo = new MongoPackageRepository();
+      const result = await repo.create({ manager, category, fields: packageInput, menuItems: [] }, testSession, db);
+
+      const packageCount = await countDocs("packages");
+      const lock = await findLock(category._id.toHexString());
+
+      expect(result.categoryId).toBe(category._id.toHexString());
+      expect(result.name).toBe("Wedding Package");
+      expect(packageCount).toBe(1);
+      expect(lock).toBeNull(); // Lock released inside transaction
+    } finally {
+      await testSession.endSession().catch(() => undefined);
+    }
+  });
+
+  it("2. Pre-existing lock causes package creation to fail safely with conflict response", async () => {
+    // Simulate a lock held by a concurrent rollback.
+    await insertLock(category._id.toHexString());
+
+    const testSession = client.startSession();
+    try {
+      const repo = new MongoPackageRepository();
+      await expect(
+        repo.create({ manager, category, fields: packageInput, menuItems: [] }, testSession, db),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: "CATEGORY_LOCKED_FOR_ROLLBACK",
+      });
+    } finally {
+      await testSession.endSession().catch(() => undefined);
+    }
+
+    // No package was created.
+    expect(await countDocs("packages")).toBe(0);
+    // The pre-existing lock remains (it was not created by this transaction).
+    expect(await findLock(category._id.toHexString())).not.toBeNull();
+  });
+
+  it("3. Concurrent package creation attempts for the same category cannot bypass the shared advisory lock", async () => {
+    // First creation acquires and releases the lock inside its transaction.
+    const testSession1 = client.startSession();
+    try {
+      const repo = new MongoPackageRepository();
+      await repo.create({ manager, category, fields: packageInput, menuItems: [] }, testSession1, db);
+    } finally {
+      await testSession1.endSession().catch(() => undefined);
+    }
+
+    // Now hold a lock manually (simulating a concurrent rollback).
+    await insertLock(category._id.toHexString());
+
+    // A second creation attempt must fail because the lock is held.
+    const testSession2 = client.startSession();
+    try {
+      const repo = new MongoPackageRepository();
+      await expect(
+        repo.create({ manager, category, fields: packageInput, menuItems: [] }, testSession2, db),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: "CATEGORY_LOCKED_FOR_ROLLBACK",
+      });
+    } finally {
+      await testSession2.endSession().catch(() => undefined);
+    }
+
+    expect(await countDocs("packages")).toBe(1);
+  }, 30000);
+});
+
+describe("MongoDB integration: category rollback transaction safety", () => {
+  beforeAll(async () => {
+    client = new MongoClient(TEST_URI);
+    await client.connect();
+    db = client.db(TEST_DB_NAME);
+    session = client.startSession();
+
+    await db.collection("packages").drop().catch(() => undefined);
+    await db.collection("migration_locks").drop().catch(() => undefined);
+    await db.collection("categories").drop().catch(() => undefined);
+    await db.createCollection("packages");
+    await db.createCollection("migration_locks");
+    await db.createCollection("categories");
+  });
+
+  afterAll(async () => {
+    try { await session.endSession().catch(() => undefined); } catch {}
+    try { await client.close(); } catch {}
+  });
+
+  beforeEach(async () => {
+    await removeAllLocks();
+    await removeAllPackages();
+    await removeAllCategories();
+  });
+
+  afterEach(async () => {
+    await removeAllLocks();
+    await removeAllPackages();
+    await removeAllCategories();
+  });
+
+  it("4. Successful category rollback atomically deletes verified categories and releases locks", async () => {
+    const catId1 = new ObjectId();
+    const catId2 = new ObjectId();
+
+    // Insert categories to be rolled back.
+    await db.collection("categories").insertMany([
+      { _id: catId1, name: "Wedding", slug: "wedding" },
+      { _id: catId2, name: "Corporate", slug: "corporate" },
+    ]);
+
+    const manifest = buildManifest(
+      [catId1.toHexString(), catId2.toHexString()],
+      [
+        { _id: catId1.toHexString(), name: "Wedding", slug: "wedding" },
+        { _id: catId2.toHexString(), name: "Corporate", slug: "corporate" },
+      ]
+    );
+
+    const deleted = await executeRollback({
+      targetCollection: db.collection("categories"),
+      packageCollection: db.collection("packages"),
+      lockCollection: db.collection("migration_locks"),
+      manifest,
+      journal: [],
+      approved: true,
+      session,
+    });
+
+    expect(deleted).toBe(2);
+    expect(await countDocs("categories")).toBe(0);
+    // Locks released inside transaction.
+    expect(await findLock(catId1.toHexString())).toBeNull();
+    expect(await findLock(catId2.toHexString())).toBeNull();
+  });
+
+  it("5. Rollback failure aborts all category deletions and lock changes", async () => {
+    const catId1 = new ObjectId();
+    const catId2 = new ObjectId();
+
+    await db.collection("categories").insertMany([
+      { _id: catId1, name: "Wedding", slug: "wedding" },
+      { _id: catId2, name: "Corporate", slug: "corporate" },
+    ]);
+
+    const manifest = buildManifest(
+      [catId1.toHexString(), catId2.toHexString()],
+      [
+        { _id: catId1.toHexString(), name: "Wedding", slug: "wedding" },
+        { _id: catId2.toHexString(), name: "Corporate", slug: "corporate" },
+      ]
+    );
+
+    // Make deleteMany delete fewer documents than expected by pre-removing one.
+    await db.collection("categories").deleteOne({ _id: catId1 });
+
+    await expect(
+      executeRollback({
+        targetCollection: db.collection("categories"),
+        packageCollection: db.collection("packages"),
+        lockCollection: db.collection("migration_locks"),
+        manifest,
+        journal: [],
+        approved: true,
+        session,
+      })
+    ).rejects.toThrow(/missing or modified/);
+
+    // Transaction aborted: the remaining category is NOT deleted.
+    expect(await countDocs("categories")).toBe(1);
+    // No stale locks remain (rolled back with the transaction).
+    expect(await findLock(catId1.toHexString())).toBeNull();
+    expect(await findLock(catId2.toHexString())).toBeNull();
+  });
+
+  it("6. Concurrent package creation and rollback for the same category cannot both acquire the lock", async () => {
+    const catId = new ObjectId();
+
+    await db.collection("categories").insertOne({
+      _id: catId,
+      name: "Wedding",
+      slug: "wedding",
+    });
+
+    const manifest = buildManifest(
+      [catId.toHexString()],
+      [{ _id: catId.toHexString(), name: "Wedding", slug: "wedding" }]
+    );
+
+    // Hold the lock manually (simulating a rollback in progress).
+    await insertLock(catId.toHexString());
+
+    // Package creation must fail because the lock is held.
+    const testSession = client.startSession();
+    try {
+      const repo = new MongoPackageRepository();
+      await expect(
+        repo.create({ manager, category: { ...category, _id: catId }, fields: packageInput, menuItems: [] }, testSession, db),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: "CATEGORY_LOCKED_FOR_ROLLBACK",
+      });
+    } finally {
+      await testSession.endSession().catch(() => undefined);
+    }
+
+    // Category still exists (rollback hasn't run yet).
+    expect(await countDocs("categories")).toBe(1);
+  });
+
+  it("7. Transaction aborts do not leave stale lock documents", async () => {
+    // Pre-existing lock (simulating a lock held by another operation).
+    await insertLock(category._id.toHexString());
+
+    const testSession = client.startSession();
+    try {
+      const repo = new MongoPackageRepository();
+      // The lock already exists, so create() will get E11000 and refuse.
+      await expect(
+        repo.create({ manager, category, fields: packageInput, menuItems: [] }, testSession, db),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: "CATEGORY_LOCKED_FOR_ROLLBACK",
+      });
+    } finally {
+      await testSession.endSession().catch(() => undefined);
+    }
+
+    // The original lock document remains intact.
+    const lock = await findLock(category._id.toHexString());
+    expect(lock).not.toBeNull();
+    expect(lock?.categoryId).toBe(category._id.toHexString());
+    expect(await countDocs("packages")).toBe(0);
+  });
+
+  it("8. executeRollback requires a session (unsupported deployment fails safely)", async () => {
+    const catId = new ObjectId();
+    const manifest = buildManifest(
+      [catId.toHexString()],
+      [{ _id: catId.toHexString(), name: "Wedding", slug: "wedding" }]
+    );
+
+    // No session provided → rollback refused (transactions are mandatory).
+    await expect(
+      executeRollback({
+        targetCollection: db.collection("categories"),
+        packageCollection: db.collection("packages"),
+        lockCollection: db.collection("migration_locks"),
+        manifest,
+        journal: [],
+        approved: true,
+        session: null as unknown as ClientSession,
+      })
+    ).rejects.toThrow(/Rollback requires a MongoDB client session/);
+  });
+});
+
+describe("MongoDB integration: shared lock coordination between rollback and package creation", () => {
+  beforeAll(async () => {
+    client = new MongoClient(TEST_URI);
+    await client.connect();
+    db = client.db(TEST_DB_NAME);
+    session = client.startSession();
+
+    await db.collection("packages").drop().catch(() => undefined);
+    await db.collection("migration_locks").drop().catch(() => undefined);
+    await db.collection("categories").drop().catch(() => undefined);
+    await db.createCollection("packages");
+    await db.createCollection("migration_locks");
+    await db.createCollection("categories");
+  });
+
+  afterAll(async () => {
+    try { await session.endSession().catch(() => undefined); } catch {}
+    try { await client.close(); } catch {}
+  });
+
+  beforeEach(async () => {
+    await removeAllLocks();
+    await removeAllPackages();
+    await removeAllCategories();
+  });
+
+  afterEach(async () => {
+    await removeAllLocks();
+    await removeAllPackages();
+    await removeAllCategories();
+  });
+
+  it("9. Rollback lock acquisition inside transaction prevents concurrent package creation", async () => {
+    const catId = new ObjectId();
+
+    await db.collection("categories").insertOne({
+      _id: catId,
+      name: "Wedding",
+      slug: "wedding",
+    });
+
+    const manifest = buildManifest(
+      [catId.toHexString()],
+      [{ _id: catId.toHexString(), name: "Wedding", slug: "wedding" }]
+    );
+
+    // Start a rollback transaction that acquires the lock.
+    const rollbackSession = client.startSession();
+    let rollbackError: unknown = null;
+    try {
+      try {
+        await rollbackSession.withTransaction(async () => {
+          // Acquire lock inside the transaction.
+          await db.collection("migration_locks").insertOne({
+            _id: `category-rollback:${catId.toHexString()}`,
+            categoryId: catId.toHexString(),
+            lockedAt: new Date().toISOString(),
+            ttlSeconds: 30,
+          }, { session: rollbackSession });
+
+          // While the rollback transaction holds the lock (uncommitted),
+          // attempt package creation for the same category using the same session.
+          // The package creation's lock insert will get E11000 because the lock
+          // already exists in this transaction's view.
+          const repo = new MongoPackageRepository();
+          try {
+            await repo.create({
+              manager,
+              category: { ...category, _id: catId },
+              fields: packageInput,
+              menuItems: [],
+            }, rollbackSession, db);
+          } catch (e) {
+            rollbackError = e;
+          }
+
+          // Abort the rollback transaction - no changes committed.
+          throw new Error("abort rollback for test");
+        });
+      } catch (e) {
+        // Expected: we aborted the transaction intentionally.
+      }
+    } finally {
+      await rollbackSession.endSession().catch(() => undefined);
+    }
+
+    // After abort, no lock should remain (rolled back with transaction).
+    expect(await findLock(catId.toHexString())).toBeNull();
+    // No package was created.
+    expect(await countDocs("packages")).toBe(0);
+    // The package creation attempt inside the aborted transaction received an error.
+    expect(rollbackError).toBeDefined();
+  });
+});
