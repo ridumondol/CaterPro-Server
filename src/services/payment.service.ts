@@ -33,9 +33,6 @@ function requiredField(data: Record<string, unknown>, key: string): string {
   return typeof value === "string" && value.trim() ? value.trim() : "";
 }
 
-// In-memory store to track initiated sessions for duplicate prevention
-const initiatedSessions = new Map<string, string>(); // bookingId -> transactionId
-
 export class BookingPaymentService implements PaymentService {
   constructor(
     private readonly bookings: BookingRepository,
@@ -67,39 +64,46 @@ export class BookingPaymentService implements PaymentService {
       throw new AppError(403, "Only the booking owner can initiate payment", "FORBIDDEN");
     }
 
-    // Check for existing session (duplicate prevention)
-    // First check in-memory map for performance, then database for persistence across restarts
-    let existingSessionKey = initiatedSessions.get(bookingId);
-    if (!existingSessionKey) {
-      const existingTransaction = await this.transactions.findByBookingId(bookingId, "Pending");
-      if (existingTransaction) {
-        existingSessionKey = existingTransaction.transactionId;
-        // Populate the map for future lookups
-        initiatedSessions.set(bookingId, existingSessionKey);
-      }
+    const existingTransaction = await this.transactions.findByBookingId(bookingId, "Pending");
+    if (existingTransaction) {
+      return {
+        gatewayUrl: existingTransaction.gatewayUrl ?? "",
+        transaction: existingTransaction,
+        booking: booking as any,
+        reused: true,
+      };
     }
-    if (existingSessionKey) {
-      const existingTransaction = await this.transactions.findByTransactionId(
-        existingSessionKey
+
+    const transactionId = `CPTX-${booking._id}-${Date.now().toString(36).toUpperCase()}`;
+    const reserved = await this.bookings.reservePayment(
+      String(booking._id),
+      transactionId
+    );
+    if (!reserved) {
+      const currentBooking = await this.bookings.findById(bookingId);
+      if (!currentBooking) {
+        throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
+      }
+      if (currentBooking.paymentStatus === "Paid") {
+        throw new AppError(409, "Booking is already paid", "ALREADY_PAID");
+      }
+      const pendingTransaction = await this.transactions.findByBookingId(
+        bookingId,
+        "Pending"
       );
-      if (existingTransaction && existingTransaction.status === "Paid") {
+      if (pendingTransaction) {
         return {
-          gatewayUrl: existingTransaction.gatewayUrl ?? "",
-          transaction: existingTransaction,
-          booking: booking as any,
+          gatewayUrl: pendingTransaction.gatewayUrl ?? "",
+          transaction: pendingTransaction,
+          booking: currentBooking as any,
           reused: true,
         };
       }
-      if (existingTransaction) {
-        // Update booking payment status to Pending for existing pending transaction
-        await this.bookings.setPayment(String(booking._id), "Pending", existingTransaction.transactionId);
-        return {
-          gatewayUrl: existingTransaction.gatewayUrl ?? "",
-          transaction: existingTransaction,
-          booking: booking as any,
-          reused: true,
-        };
-      }
+      throw new AppError(
+        409,
+        "Another payment initiation is already in progress",
+        "PAYMENT_INITIATION_IN_PROGRESS"
+      );
     }
 
     // Use the injected gateway's initiate method
@@ -115,7 +119,7 @@ export class BookingPaymentService implements PaymentService {
         failUrl: `${clientOrigin()}/payments/failure?bookingId=${booking._id}`,
         cancelUrl: `${clientOrigin()}/payments/cancel?bookingId=${booking._id}`,
         ipnUrl: `${env.serverPublicUrl}/api/v1/payments/sslcommerz/ipn`,
-        transactionId: `CPTX-${booking._id}-${Date.now().toString(36).toUpperCase()}`,
+        transactionId,
       });
     } catch (error: any) {
       // Create a failed transaction when gateway initiation fails
@@ -127,10 +131,11 @@ export class BookingPaymentService implements PaymentService {
         managerId: String(booking.managerId),
         amount: booking.totalAmount,
         currency: "BDT",
-        paymentMethod: this.determinePaymentMethod(),
+        paymentMethod: "SSLCommerz",
         status: "Failed",
         gatewayUrl: "",
         gatewaySessionKey: undefined,
+        failureReason: null,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -140,34 +145,24 @@ export class BookingPaymentService implements PaymentService {
       throw new AppError(502, "Payment gateway rejected the payment request", "PAYMENT_GATEWAY_ERROR");
     }
 
-    // Determine payment method based on gateway type
-    const paymentMethod = this.determinePaymentMethod();
-
-    // Store the initiated session for duplicate prevention
     const sessionKey = gatewayResult.sessionKey;
-    if (sessionKey) {
-      initiatedSessions.set(bookingId, sessionKey);
-    }
 
-    // Extract session key from the gateway result
     const transactionCreated = await this.transactions.create({
-      transactionId: sessionKey || `CPTX-${booking._id}`,
+      transactionId,
       bookingId: String(booking._id),
       bookingCode: booking.bookingCode,
       customerId: String(actor.id),
       managerId: String(booking.managerId),
       amount: booking.totalAmount,
       currency: "BDT",
-      paymentMethod: paymentMethod,
+      paymentMethod: "SSLCommerz",
       status: "Pending",
       gatewayUrl: gatewayResult.gatewayUrl,
       gatewaySessionKey: sessionKey || undefined,
+      failureReason: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     });
-
-    // Update booking payment status to Pending
-    await this.bookings.setPayment(String(booking._id), "Pending", transactionCreated.transactionId);
 
     // Return result matching PaymentInitiationResult interface
     return {
@@ -252,7 +247,12 @@ export class BookingPaymentService implements PaymentService {
       throw new AppError(409, "Verified payment amount does not match the stored total", "AMOUNT_MISMATCH");
     }
 
-    const paid = await this.transactions.markPaid(String(transaction._id), valId);
+    let paid: TransactionDocument | null;
+    try {
+      paid = await this.transactions.markPaid(String(transaction._id), valId);
+    } catch {
+      throw new AppError(503, "Payment processing is temporarily unavailable", "PAYMENT_TEMPORARY_FAILURE");
+    }
     if (!paid) {
       const current = await this.transactions.findById(String(transaction._id));
       if (current?.status === "Paid") {
@@ -261,7 +261,12 @@ export class BookingPaymentService implements PaymentService {
       }
       throw new AppError(409, "Payment was already processed", "DUPLICATE_PAYMENT");
     }
-    const updatedBooking = await this.bookings.setPayment(String(booking._id), "Paid", transaction.transactionId);
+    let updatedBooking: Awaited<ReturnType<BookingRepository["setPayment"]>>;
+    try {
+      updatedBooking = await this.bookings.setPayment(String(booking._id), "Paid", transaction.transactionId);
+    } catch {
+      throw new AppError(503, "Payment processing is temporarily unavailable", "PAYMENT_TEMPORARY_FAILURE");
+    }
     if (!updatedBooking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
     return {
       transaction: paid,
@@ -275,6 +280,12 @@ export class BookingPaymentService implements PaymentService {
     booking: Awaited<ReturnType<BookingRepository["findById"]>>
   ): Promise<PaymentVerificationResult> {
     if (!booking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
+    if (booking.status !== "Completed") {
+      throw new AppError(409, "Payment is available only after the event is Completed", "PAYMENT_NOT_AVAILABLE");
+    }
+    if (transaction.amount !== booking.totalAmount) {
+      throw new AppError(409, "Stored payment amount does not match the booking total", "AMOUNT_MISMATCH");
+    }
     if (booking.paymentStatus === "Paid") {
       return {
         transaction,
@@ -282,7 +293,12 @@ export class BookingPaymentService implements PaymentService {
         alreadyPaid: true,
       };
     }
-    const updatedBooking = await this.bookings.setPayment(String(booking._id), "Paid", transaction.transactionId);
+    let updatedBooking: Awaited<ReturnType<BookingRepository["setPayment"]>>;
+    try {
+      updatedBooking = await this.bookings.setPayment(String(booking._id), "Paid", transaction.transactionId);
+    } catch {
+      throw new AppError(503, "Payment processing is temporarily unavailable", "PAYMENT_TEMPORARY_FAILURE");
+    }
     if (!updatedBooking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
     return {
       transaction,
@@ -291,26 +307,8 @@ export class BookingPaymentService implements PaymentService {
     };
   }
 
-  // Determine payment method based on gateway configuration
-  private determinePaymentMethod(): "Stripe" | "SSLCommerz" {
-    // Check gateway type by looking at paymentMethod property first
-    const gatewayAny = this.gateway as any;
-    if (gatewayAny.paymentMethod) {
-      return gatewayAny.paymentMethod;
-    }
-    // Fall back to checking SSLCommerz-specific properties
-    if (gatewayAny.isConfigured && (this.gateway as any).isConfigured()) {
-      if (gatewayAny.sslczStoreId || gatewayAny.storeId) {
-        return "SSLCommerz";
-      }
-    }
-    return "Stripe";
-  }
-
   async handleIpn(payload: Record<string, unknown>): Promise<PaymentVerificationResult> {
-    // Handle payment gateway IPN callback
     const valId = requiredField(payload, "val_id");
-    const status = String(payload.status || payload.APIStatus || "").toUpperCase();
 
     if (!valId) {
       throw new AppError(400, "Validation ID is required in IPN payload", "VALIDATION_ID_REQUIRED");
@@ -323,39 +321,10 @@ export class BookingPaymentService implements PaymentService {
       throw new AppError(404, "Transaction not found", "PAYMENT_NOT_FOUND");
     }
 
-    // Validate with the injected gateway
-    const validation = await this.gateway.validate(valId);
-    if (!validation.valid) {
-      await this.transactions.markFailed(String(transaction._id), "IPN validation failed");
-      await this.bookings.setPayment(String(transaction.bookingId), "Failed", transaction.transactionId);
-      throw new AppError(400, "Payment could not be verified via IPN", "PAYMENT_VERIFICATION_FAILED");
-    }
-    if (validation.transactionId && validation.transactionId !== transaction.transactionId) {
-      // Allow validation to proceed even if transaction ID mismatches,
-      // since the gateway may have its own transaction tracking
-      throw new AppError(400, "Payment response belongs to another transaction", "PAYMENT_VERIFICATION_FAILED");
-    }
-    if (validation.amount !== transaction.amount || validation.currency !== "BDT") {
-      await this.transactions.markFailed(String(transaction._id), "IPN amount mismatch");
-      await this.bookings.setPayment(String(transaction.bookingId), "Failed", transaction.transactionId);
-      throw new AppError(409, "Verified payment amount does not match the stored total", "AMOUNT_MISMATCH");
-    }
-
-    const paid = await this.transactions.markPaid(String(transaction._id), valId);
-    if (!paid) {
-      const current = await this.transactions.findById(String(transaction._id));
-      if (current?.status === "Paid") {
-        const currentBooking = await this.bookings.findById(transaction.bookingId);
-        return this.ensureIpnBookingPaid(current, currentBooking);
-      }
-      throw new AppError(409, "Payment was already processed", "DUPLICATE_PAYMENT");
-    }
     const booking = await this.bookings.findById(transaction.bookingId);
-    if (!booking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
-    return {
-      transaction: paid,
-      booking,
-      alreadyPaid: false,
-    };
+    if (transaction.status === "Paid") {
+      return this.ensureIpnBookingPaid(transaction, booking);
+    }
+    return this.finalize(transaction, booking, valId, true);
   }
 }

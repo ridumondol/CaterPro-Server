@@ -409,6 +409,16 @@ class MemoryBookings implements BookingRepository {
     return booking;
   }
 
+  async reservePayment(id: string, transactionId: string): Promise<boolean> {
+    const booking = await this.findById(id);
+    if (!booking || booking.paymentStatus === "Pending" || booking.paymentStatus === "Paid") {
+      return false;
+    }
+    booking.paymentStatus = "Pending";
+    booking.transactionId = transactionId;
+    return true;
+  }
+
   async setPayment(id: string, paymentStatus: BookingDocument["paymentStatus"], transactionId: string | null = null): Promise<BookingDocument | null> {
     const booking = await this.findById(id);
     if (!booking) return null;
@@ -433,6 +443,15 @@ class MemoryTransactions implements TransactionRepository {
 
   async findPendingForBooking(bookingId: string): Promise<TransactionDocument | null> {
     return this.store.transactions.find((item) => item.bookingId === bookingId && item.status === "Pending") ?? null;
+  }
+
+  async findByBookingId(
+    bookingId: string,
+    status?: TransactionDocument["status"]
+  ): Promise<TransactionDocument | null> {
+    return this.store.transactions.find(
+      (item) => item.bookingId === bookingId && (!status || item.status === status)
+    ) ?? null;
   }
 
   async create(input: Omit<TransactionDocument, "_id">): Promise<TransactionDocument> {

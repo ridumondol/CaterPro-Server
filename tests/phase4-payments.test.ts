@@ -54,7 +54,7 @@ function failingRepo<T extends object>(base: T, overrides: Partial<T>): T {
 
 describe("Phase 4 pay-after-completion initiation", () => {
   it("uses the stored booking total and creates a pending transaction", async () => {
-    const { app, store } = setup("customer");
+    const { app, store, gateway } = setup("customer");
 
     const res = await initiate(app);
     expect(res.status).toBe(200);
@@ -65,6 +65,10 @@ describe("Phase 4 pay-after-completion initiation", () => {
       status: "Pending",
     });
     expect(res.body.data.gatewayUrl).toContain("https://pay.test/");
+    expect(res.body.data.transaction.transactionId).toBe(gateway.lastInitiation?.transactionId);
+    expect(res.body.data.transaction.gatewaySessionKey).toBe(
+      `session-${gateway.lastInitiation?.transactionId}`
+    );
     expect(store.bookings[0].paymentStatus).toBe("Pending");
     expect(store.transactions).toHaveLength(1);
   });
@@ -78,6 +82,11 @@ describe("Phase 4 pay-after-completion initiation", () => {
 
     const tampered = await initiate(pendingEvent.app, { amount: 1, totalAmount: 1 });
     expect(tampered.status).toBe(400);
+
+    const unsupportedGateway = await initiate(setup("customer").app, {
+      gateway: "stripe",
+    });
+    expect(unsupportedGateway.status).toBe(400);
   });
 
   it("enforces customer ownership and authentication", async () => {
@@ -103,6 +112,36 @@ describe("Phase 4 pay-after-completion initiation", () => {
     expect(second.status).toBe(200);
     expect(second.body.message).toContain("Existing");
     expect(second.body.data.transaction.transactionId).toBe(first.body.data.transaction.transactionId);
+    expect(store.transactions).toHaveLength(1);
+  });
+
+  it("allows only one concurrent payment initiation for a booking", async () => {
+    const { app, store, gateway } = setup("customer");
+    const initiateSpy = vi.spyOn(gateway, "initiate");
+    let continueInitiation!: () => void;
+    const initiationGate = new Promise<void>((resolve) => {
+      continueInitiation = resolve;
+    });
+    initiateSpy.mockImplementation(async (input) => {
+      await initiationGate;
+      return {
+        gatewayUrl: `https://pay.test/${input.transactionId}`,
+        sessionKey: `session-${input.transactionId}`,
+      };
+    });
+
+    const firstResponsePromise = initiate(app);
+    await vi.waitFor(() => expect(initiateSpy).toHaveBeenCalledTimes(1));
+    const secondResponse = await initiate(app);
+
+    expect(secondResponse.status).toBe(409);
+    expect(secondResponse.body.code).toBe(
+      "PAYMENT_INITIATION_IN_PROGRESS"
+    );
+    expect(initiateSpy).toHaveBeenCalledTimes(1);
+    continueInitiation();
+    const firstResponse = await firstResponsePromise;
+    expect(firstResponse.status).toBe(200);
     expect(store.transactions).toHaveLength(1);
   });
 
@@ -572,6 +611,36 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
     expect(currencyRes.status).toBe(409);
     expect(currencyCtx.store.transactions[0].status).toBe("Pending");
     expect(currencyCtx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
+  it("does not mark a payment paid if the booking is no longer completed", async () => {
+    const ctx = await paidFlow();
+    ctx.store.bookings[0].status = "Cancelled";
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-BOOKING-STATUS", status: "VALID" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.verified).toBe(false);
+    expect(ctx.gateway.validate).not.toHaveBeenCalled();
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Pending");
+  });
+
+  it("does not mark a payment paid if its stored amount differs from the booking total", async () => {
+    const ctx = await paidFlow();
+    ctx.store.bookings[0].totalAmount += 1;
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/sslcommerz/ipn")
+      .send({ tran_id: ctx.transactionId, val_id: "VAL-BOOKING-AMOUNT", status: "VALID" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.verified).toBe(false);
+    expect(ctx.gateway.validate).not.toHaveBeenCalled();
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Pending");
   });
 
   it("returns 4xx without state changes when the gateway says the transaction is not VALID", async () => {

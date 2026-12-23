@@ -101,6 +101,7 @@ export interface BookingRepository {
     status: BookingStatus,
     completedAt?: Date | null
   ): Promise<BookingDocument | null>;
+  reservePayment(id: string, transactionId: string): Promise<boolean>;
   setPayment(
     id: string,
     paymentStatus: BookingPaymentStatus,

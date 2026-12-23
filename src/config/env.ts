@@ -56,6 +56,60 @@ function isAbsoluteHttpUrl(value: string): URL | null {
   }
 }
 
+function canonicalHttpsOrigin(value: string): string | null {
+  const url = isAbsoluteHttpUrl(value);
+  if (
+    !url ||
+    url.protocol !== "https:" ||
+    isLoopbackHost(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+  return url.origin;
+}
+
+function canonicalHttpOrigin(value: string): string | null {
+  const url = isAbsoluteHttpUrl(value);
+  if (
+    !url ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+  return url.origin;
+}
+
+function canonicalHttpUrl(value: string): string | null {
+  const url = isAbsoluteHttpUrl(value);
+  if (!url || url.username || url.password || url.search || url.hash) return null;
+  return url.href.replace(/\/+$/, "");
+}
+
+function canonicalHttpsUrl(value: string): string | null {
+  const url = isAbsoluteHttpUrl(value);
+  if (
+    !url ||
+    url.protocol !== "https:" ||
+    isLoopbackHost(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
 function isValidServerPublicUrl(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed || trimmed.endsWith("/")) return false;
@@ -88,7 +142,7 @@ function validateClientUrl(raw: string, isProd: boolean): boolean {
     const trimmed = part.trim().replace(/\/+$/, "");
     if (!trimmed || trimmed === "*") return false;
     const url = isAbsoluteHttpUrl(trimmed);
-    if (!url) return false;
+    if (!url || (isProd && url.protocol !== "https:")) return false;
     if (isProd && isLoopbackHost(url.hostname)) return false;
   }
   return true;
@@ -129,8 +183,7 @@ const devEnvSchema = z.object({
   SSLCZ_IS_LIVE: z
     .string()
     .optional()
-    .transform((v) => v === "true"),
-  STRIPE_SECRET_KEY: z.string().default(""),
+    .transform((value) => value?.trim().toLowerCase() === "true"),
   GEMINI_API_KEY: z.string().default(""),
   GEMINI_MODEL: z.string().default("gemini-2.5-flash"),
   SEED_ADMIN_NAME: z.string().default("CaterPro Admin"),
@@ -140,9 +193,45 @@ const devEnvSchema = z.object({
 
 export function parseEnv(rawEnv: Record<string, string | undefined>) {
   const nodeEnv = rawEnv.NODE_ENV ?? "development";
+  const configuredAuthOrigin = canonicalHttpOrigin(
+    rawEnv.BETTER_AUTH_URL?.trim() || "http://localhost:3000"
+  );
+  const authConfigFailures: string[] = [];
+
+  if (!configuredAuthOrigin) {
+    authConfigFailures.push("BETTER_AUTH_URL");
+  } else {
+    const configuredJwks = rawEnv.BETTER_AUTH_JWKS_URL?.trim();
+    const configuredIssuer = rawEnv.BETTER_AUTH_ISSUER?.trim();
+    const configuredAudience = rawEnv.BETTER_AUTH_AUDIENCE?.trim();
+    if (
+      configuredJwks &&
+      canonicalHttpUrl(configuredJwks) !== `${configuredAuthOrigin}/api/auth/jwks`
+    ) {
+      authConfigFailures.push("BETTER_AUTH_JWKS_URL");
+    }
+    if (
+      configuredIssuer &&
+      canonicalHttpOrigin(configuredIssuer) !== configuredAuthOrigin
+    ) {
+      authConfigFailures.push("BETTER_AUTH_ISSUER");
+    }
+    if (
+      configuredAudience &&
+      canonicalHttpOrigin(configuredAudience) !== configuredAuthOrigin
+    ) {
+      authConfigFailures.push("BETTER_AUTH_AUDIENCE");
+    }
+  }
+
+  if (nodeEnv !== "production" && authConfigFailures.length > 0) {
+    throw new Error(
+      `Invalid authentication environment configuration. Check these variables: ${authConfigFailures.join(", ")}`
+    );
+  }
 
   if (nodeEnv === "production") {
-    const failing: string[] = [];
+    const failing: string[] = [...authConfigFailures];
 
     const clientUrl = rawEnv.CLIENT_URL?.trim() ?? "";
     if (!clientUrl || !validateClientUrl(clientUrl, true)) {
@@ -180,13 +269,49 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     for (const key of requiredProdUrls) {
       const value = rawEnv[key]?.trim() ?? "";
       const url = isAbsoluteHttpUrl(value);
-      if (!url || isLoopbackHost(url.hostname)) {
+      if (!url || url.protocol !== "https:" || isLoopbackHost(url.hostname)) {
         failing.push(key);
+      }
+    }
+
+    const authOrigin = canonicalHttpsOrigin(rawEnv.BETTER_AUTH_URL?.trim() ?? "");
+    if (!authOrigin) {
+      failing.push("BETTER_AUTH_URL");
+    } else {
+      const jwksUrl = canonicalHttpsUrl(rawEnv.BETTER_AUTH_JWKS_URL?.trim() ?? "");
+      if (jwksUrl !== `${authOrigin}/api/auth/jwks`) {
+        failing.push("BETTER_AUTH_JWKS_URL");
+      }
+      if (
+        canonicalHttpsOrigin(rawEnv.BETTER_AUTH_ISSUER?.trim() ?? "") !== authOrigin
+      ) {
+        failing.push("BETTER_AUTH_ISSUER");
+      }
+      if (
+        canonicalHttpsOrigin(rawEnv.BETTER_AUTH_AUDIENCE?.trim() ?? "") !== authOrigin
+      ) {
+        failing.push("BETTER_AUTH_AUDIENCE");
       }
     }
 
     if (!isValidServerPublicUrl(rawEnv.SERVER_PUBLIC_URL?.trim() ?? "")) {
       failing.push("SERVER_PUBLIC_URL");
+    }
+
+    const sslStoreId = rawEnv.SSLCZ_STORE_ID?.trim() ?? "";
+    const sslStorePasswd = rawEnv.SSLCZ_STORE_PASSWD?.trim() ?? "";
+    const sslMode = rawEnv.SSLCZ_IS_LIVE?.trim().toLowerCase();
+    if (Boolean(sslStoreId) !== Boolean(sslStorePasswd)) {
+      failing.push("SSLCZ_STORE_ID", "SSLCZ_STORE_PASSWD");
+    }
+    if (sslMode !== undefined && sslMode !== "true" && sslMode !== "false") {
+      failing.push("SSLCZ_IS_LIVE");
+    }
+    if ((sslStoreId || sslStorePasswd) && sslMode === undefined) {
+      failing.push("SSLCZ_IS_LIVE");
+    }
+    if (sslMode === "true" && (!sslStoreId || !sslStorePasswd)) {
+      failing.push("SSLCZ_STORE_ID", "SSLCZ_STORE_PASSWD");
     }
 
     if (failing.length > 0) {
@@ -212,17 +337,9 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     mongodbDbName: parsed.MONGODB_DB_NAME,
     betterAuthUrl: parsed.BETTER_AUTH_URL,
     betterAuthJwksUrl:
-      parsed.NODE_ENV === "production"
-        ? `${parsed.BETTER_AUTH_URL.replace(/\/+$/, "")}/api/auth/jwks`
-        : parsed.BETTER_AUTH_JWKS_URL,
-    betterAuthIssuer:
-      parsed.NODE_ENV === "production"
-        ? parsed.BETTER_AUTH_URL.replace(/\/+$/, "")
-        : parsed.BETTER_AUTH_ISSUER,
-    betterAuthAudience:
-      parsed.NODE_ENV === "production"
-        ? parsed.BETTER_AUTH_URL.replace(/\/+$/, "")
-        : parsed.BETTER_AUTH_AUDIENCE,
+      `${configuredAuthOrigin}/api/auth/jwks`,
+    betterAuthIssuer: configuredAuthOrigin,
+    betterAuthAudience: configuredAuthOrigin,
     sslczStoreId: parsed.SSLCZ_STORE_ID,
     sslczStorePasswd: parsed.SSLCZ_STORE_PASSWD,
     sslczIsLive: parsed.SSLCZ_IS_LIVE,

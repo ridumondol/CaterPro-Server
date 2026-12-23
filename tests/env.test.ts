@@ -29,6 +29,24 @@ describe("Server environment validation", () => {
     expect(parsed.betterAuthJwksUrl).toBe("http://localhost:3000/api/auth/jwks");
   });
 
+  it("derives development verification settings from the canonical auth origin", () => {
+    const parsed = parseEnv({
+      NODE_ENV: "development",
+      BETTER_AUTH_URL: "http://localhost:3100/",
+    });
+    expect(parsed.betterAuthJwksUrl).toBe("http://localhost:3100/api/auth/jwks");
+    expect(parsed.betterAuthIssuer).toBe("http://localhost:3100");
+    expect(parsed.betterAuthAudience).toBe("http://localhost:3100");
+
+    expect(() =>
+      parseEnv({
+        NODE_ENV: "development",
+        BETTER_AUTH_URL: "http://localhost:3100",
+        BETTER_AUTH_ISSUER: "http://localhost:3000",
+      })
+    ).toThrowError(/BETTER_AUTH_ISSUER/);
+  });
+
   it("accepts a valid production environment and normalizes CLIENT_URL", () => {
     const parsed = parseEnv(validProdEnv);
     expect(parsed.nodeEnv).toBe("production");
@@ -36,17 +54,47 @@ describe("Server environment validation", () => {
     expect(parsed.serverPublicUrl).toBe("https://api.example.invalid");
   });
 
-  it("uses the production BetterAuth origin for JWKS, issuer and audience", () => {
-    const parsed = parseEnv({
-      ...validProdEnv,
-      BETTER_AUTH_JWKS_URL: "https://wrong.example.invalid/api/auth/jwks",
-      BETTER_AUTH_ISSUER: "https://wrong.example.invalid",
-      BETTER_AUTH_AUDIENCE: "https://wrong.example.invalid",
-    });
+  it("rejects production JWKS, issuer, and audience values that differ from the auth origin", () => {
+    const invalidAuthSettings = [
+      {
+        key: "BETTER_AUTH_JWKS_URL",
+        value: "https://wrong.example.invalid/api/auth/jwks",
+      },
+      {
+        key: "BETTER_AUTH_ISSUER",
+        value: "https://wrong.example.invalid",
+      },
+      {
+        key: "BETTER_AUTH_AUDIENCE",
+        value: "https://wrong.example.invalid",
+      },
+    ] as const;
 
+    for (const { key, value } of invalidAuthSettings) {
+      expect(() => parseEnv({ ...validProdEnv, [key]: value })).toThrowError(
+        new RegExp(key)
+      );
+    }
+
+    const parsed = parseEnv(validProdEnv);
     expect(parsed.betterAuthJwksUrl).toBe("https://app.example.invalid/api/auth/jwks");
     expect(parsed.betterAuthIssuer).toBe("https://app.example.invalid");
     expect(parsed.betterAuthAudience).toBe("https://app.example.invalid");
+  });
+
+  it("requires a canonical HTTPS origin for production BetterAuth", () => {
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        BETTER_AUTH_URL: "https://app.example.invalid/auth",
+      })
+    ).toThrowError(/BETTER_AUTH_URL/);
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        BETTER_AUTH_URL: "http://app.example.invalid",
+      })
+    ).toThrowError(/BETTER_AUTH_URL/);
   });
 
   it("fails in production when required variables are missing", () => {
@@ -109,5 +157,44 @@ describe("Server environment validation", () => {
     expect(() =>
       parseEnv({ ...validProdEnv, CLIENT_URL: "https://app.example.invalid, ," })
     ).toThrowError(/CLIENT_URL/);
+
+    expect(() =>
+      parseEnv({ ...validProdEnv, CLIENT_URL: "http://app.example.invalid" })
+    ).toThrowError(/CLIENT_URL/);
+  });
+
+  it("requires complete SSLCommerz credentials and an explicit production mode", () => {
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        SSLCZ_STORE_ID: "sandbox-store",
+        SSLCZ_STORE_PASSWD: "placeholder",
+      })
+    ).toThrowError(/SSLCZ_IS_LIVE/);
+
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        SSLCZ_IS_LIVE: "true",
+      })
+    ).toThrowError(/SSLCZ_STORE_ID.*SSLCZ_STORE_PASSWD/);
+
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        SSLCZ_STORE_ID: "sandbox-store",
+        SSLCZ_STORE_PASSWD: "placeholder",
+        SSLCZ_IS_LIVE: "sandbox",
+      })
+    ).toThrowError(/SSLCZ_IS_LIVE/);
+
+    expect(() =>
+      parseEnv({
+        ...validProdEnv,
+        SSLCZ_STORE_ID: "test-store",
+        SSLCZ_STORE_PASSWD: "placeholder",
+        SSLCZ_IS_LIVE: "false",
+      })
+    ).not.toThrow();
   });
 });

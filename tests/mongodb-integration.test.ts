@@ -1,6 +1,7 @@
 import { MongoClient, type ClientSession, type Db, type Document } from "mongodb";
+import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
-import { MongoPackageRepository } from "../src/repositories/mongo.js";
+import { MongoBookingRepository, MongoPackageRepository } from "../src/repositories/mongo.js";
 import { executeRollback } from "../src/scripts/migrateCategories.js";
 import { createMigrationManifest } from "../src/scripts/migrateCategories.js";
 import { validateMigrationManifest } from "../src/scripts/migrateCategories.js";
@@ -8,11 +9,21 @@ import { AppError } from "../src/utils/AppError.js";
 import type { CategoryDocument, ManagerSnapshot, MenuItemDocument } from "../src/domain/types.js";
 import type { CreatePackageInput } from "../src/domain/schemas.js";
 
-// Isolated test database on a local MongoDB replica set (port 27018).
-// Production is never touched: this uses a separate mongod instance and
-// a dedicated test database name.
-const TEST_URI = "mongodb://127.0.0.1:27018";
+let testUri: string;
 const TEST_DB_NAME = "caterpro_transaction_test";
+let replicaSet: MongoMemoryReplSet | undefined;
+
+beforeAll(async () => {
+  const instance = await MongoMemoryReplSet.create({
+    replSet: { count: 1, storageEngine: "wiredTiger" },
+  });
+  replicaSet = instance;
+  testUri = instance.getUri();
+}, 120_000);
+
+afterAll(async () => {
+  await replicaSet?.stop();
+});
 
 let client: MongoClient;
 let db: Db;
@@ -92,7 +103,7 @@ async function removeAllCategories(): Promise<void> {
 
 describe("MongoDB integration: package creation transaction safety", () => {
   beforeAll(async () => {
-    client = new MongoClient(TEST_URI);
+    client = new MongoClient(testUri);
     await client.connect();
     db = client.db(TEST_DB_NAME);
     session = client.startSession();
@@ -196,7 +207,7 @@ describe("MongoDB integration: package creation transaction safety", () => {
 
 describe("MongoDB integration: category rollback transaction safety", () => {
   beforeAll(async () => {
-    client = new MongoClient(TEST_URI);
+    client = new MongoClient(testUri);
     await client.connect();
     db = client.db(TEST_DB_NAME);
     session = client.startSession();
@@ -384,7 +395,7 @@ describe("MongoDB integration: category rollback transaction safety", () => {
 
 describe("MongoDB integration: shared lock coordination between rollback and package creation", () => {
   beforeAll(async () => {
-    client = new MongoClient(TEST_URI);
+    client = new MongoClient(testUri);
     await client.connect();
     db = client.db(TEST_DB_NAME);
     session = client.startSession();
@@ -474,5 +485,44 @@ describe("MongoDB integration: shared lock coordination between rollback and pac
     expect(await countDocs("packages")).toBe(0);
     // The package creation attempt inside the aborted transaction received an error.
     expect(rollbackError).toBeDefined();
+  });
+});
+
+describe("MongoDB integration: payment reservation concurrency", () => {
+  let paymentClient: MongoClient;
+  let paymentDb: Db;
+
+  beforeAll(async () => {
+    paymentClient = new MongoClient(testUri);
+    await paymentClient.connect();
+    paymentDb = paymentClient.db(`${TEST_DB_NAME}_payments`);
+    await paymentDb.createCollection("bookings").catch(() => undefined);
+  });
+
+  afterAll(async () => {
+    await paymentClient.close();
+  });
+
+  beforeEach(async () => {
+    await paymentDb.collection("bookings").deleteMany({});
+  });
+
+  it("atomically allows only one pending payment reservation per booking", async () => {
+    const bookingId = new ObjectId();
+    await paymentDb.collection("bookings").insertOne({
+      _id: bookingId,
+      paymentStatus: "Unpaid",
+    });
+    const repository = new MongoBookingRepository(paymentDb);
+
+    const results = await Promise.all([
+      repository.reservePayment(bookingId.toHexString(), "transaction-one"),
+      repository.reservePayment(bookingId.toHexString(), "transaction-two"),
+    ]);
+
+    expect(results.filter(Boolean)).toHaveLength(1);
+    const booking = await paymentDb.collection("bookings").findOne({ _id: bookingId });
+    expect(booking?.paymentStatus).toBe("Pending");
+    expect(["transaction-one", "transaction-two"]).toContain(booking?.transactionId);
   });
 });

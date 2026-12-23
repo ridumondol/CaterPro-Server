@@ -491,6 +491,8 @@ function dateRangeFilter(value: string): AnyRecord | null {
 }
 
 export class MongoBookingRepository implements BookingRepository {
+  constructor(private readonly database?: Db) {}
+
   async create(input: {
     customer: { id: string; name: string; email: string };
     package: PackageDocument;
@@ -590,6 +592,28 @@ export class MongoBookingRepository implements BookingRepository {
     return asDoc<BookingDocument>(
       await bookings.findOneAndUpdate(idFilter(id), { $set: set }, { returnDocument: "after" })
     );
+  }
+
+  async reservePayment(id: string, transactionId: string): Promise<boolean> {
+    const { bookings } = this.database
+      ? getCollections(this.database)
+      : getCollections();
+    const result = await bookings.updateOne(
+      {
+        $and: [
+          idFilter(id),
+          { paymentStatus: { $nin: ["Pending", "Paid"] } },
+        ],
+      } as Filter<AnyRecord>,
+      {
+        $set: {
+          paymentStatus: "Pending",
+          transactionId,
+          updatedAt: new Date(),
+        },
+      }
+    );
+    return result.modifiedCount === 1;
   }
 
   async setPayment(id: string, paymentStatus: BookingPaymentStatus, transactionId: string | null = null): Promise<BookingDocument | null> {
