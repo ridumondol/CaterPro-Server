@@ -222,9 +222,7 @@ export class BookingPaymentService implements PaymentService {
     }
 
     const validation = await this.gateway.validate(valId);
-    if (validation.transactionId && validation.transactionId !== transaction.transactionId) {
-      // Allow validation to proceed even if transaction ID mismatches,
-      // since the gateway may have its own transaction tracking
+    if (validation.transactionId !== transaction.transactionId) {
       // When preserveState is true (as in verify), don't mark as failed
       if (!preserveState) {
         await this.transactions.markFailed(String(transaction._id), "Gateway validation failed");

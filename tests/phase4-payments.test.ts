@@ -327,6 +327,20 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
     expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
   });
 
+  it("rejects gateway validation without a tran_id", async () => {
+    const ctx = await paidFlow();
+    ctx.gateway.validationTransactionIdOverride = "";
+
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/verify")
+      .send({ transactionId: ctx.transactionId, valId: "VAL-MISSING-TRAN" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("PAYMENT_VERIFICATION_FAILED");
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).not.toBe("Paid");
+  });
+
   it("rejects a currency mismatch without changing state", async () => {
     const ctx = await paidFlow();
     ctx.gateway.validationCurrencyOverride = "USD";

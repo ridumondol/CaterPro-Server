@@ -511,6 +511,7 @@ describe("MongoDB integration: payment reservation concurrency", () => {
     const bookingId = new ObjectId();
     await paymentDb.collection("bookings").insertOne({
       _id: bookingId,
+      status: "Completed",
       paymentStatus: "Unpaid",
     });
     const repository = new MongoBookingRepository(paymentDb);
@@ -524,5 +525,20 @@ describe("MongoDB integration: payment reservation concurrency", () => {
     const booking = await paymentDb.collection("bookings").findOne({ _id: bookingId });
     expect(booking?.paymentStatus).toBe("Pending");
     expect(["transaction-one", "transaction-two"]).toContain(booking?.transactionId);
+  });
+
+  it("does not reserve payment for a booking that is no longer completed", async () => {
+    const bookingId = new ObjectId();
+    await paymentDb.collection("bookings").insertOne({
+      _id: bookingId,
+      status: "Cancelled",
+      paymentStatus: "Unpaid",
+    });
+    const repository = new MongoBookingRepository(paymentDb);
+
+    expect(await repository.reservePayment(bookingId.toHexString(), "transaction-one")).toBe(false);
+    const booking = await paymentDb.collection("bookings").findOne({ _id: bookingId });
+    expect(booking?.paymentStatus).toBe("Unpaid");
+    expect(booking?.transactionId).toBeUndefined();
   });
 });

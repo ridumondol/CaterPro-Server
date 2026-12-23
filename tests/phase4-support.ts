@@ -411,7 +411,12 @@ class MemoryBookings implements BookingRepository {
 
   async reservePayment(id: string, transactionId: string): Promise<boolean> {
     const booking = await this.findById(id);
-    if (!booking || booking.paymentStatus === "Pending" || booking.paymentStatus === "Paid") {
+    if (
+      !booking ||
+      booking.status !== "Completed" ||
+      booking.paymentStatus === "Pending" ||
+      booking.paymentStatus === "Paid"
+    ) {
       return false;
     }
     booking.paymentStatus = "Pending";
