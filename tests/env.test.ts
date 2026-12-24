@@ -198,3 +198,40 @@ describe("Server environment validation", () => {
     ).not.toThrow();
   });
 });
+
+it("Preview deployment uses an isolated MongoDB database", () => {
+  const previewEnv = {
+    ...validProdEnv,
+    CATERPRO_DEPLOYMENT_ENV: "preview",
+    MONGODB_DB_NAME: "caterpro_preview",
+  };
+
+  expect(parseEnv(previewEnv).mongodbDbName).toBe("caterpro_preview");
+
+  expect(() =>
+    parseEnv({
+      ...validProdEnv,
+      CATERPRO_DEPLOYMENT_ENV: "preview",
+      MONGODB_DB_NAME: "caterpro",
+    })
+  ).toThrow(/MONGODB_DB_NAME/);
+});
+
+it("Production deployment cannot use the Preview database", () => {
+  expect(() =>
+    parseEnv({
+      ...validProdEnv,
+      MONGODB_DB_NAME: "caterpro_preview",
+    })
+  ).toThrow(/MONGODB_DB_NAME/);
+});
+
+it("Unknown deployment target is rejected", () => {
+  expect(() =>
+    parseEnv({
+      ...validProdEnv,
+      CATERPRO_DEPLOYMENT_ENV: "staging",
+      MONGODB_DB_NAME: "caterpro",
+    })
+  ).toThrow(/CATERPRO_DEPLOYMENT_ENV/);
+});

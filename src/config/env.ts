@@ -255,8 +255,23 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     const mongoDbName = rawEnv.MONGODB_DB_NAME?.trim() ?? "";
     if (!mongoDbName) {
       failing.push("MONGODB_DB_NAME");
-    } else if (mongoDbName !== "caterpro") {
-      failing.push("MONGODB_DB_NAME");
+    } else {
+      const deploymentTarget =
+        rawEnv.CATERPRO_DEPLOYMENT_ENV?.trim() || "production";
+
+      if (
+        deploymentTarget !== "production" &&
+        deploymentTarget !== "preview"
+      ) {
+        failing.push("CATERPRO_DEPLOYMENT_ENV");
+      }
+
+      const expectedMongoDbName =
+        deploymentTarget === "preview" ? "caterpro_preview" : "caterpro";
+
+      if (mongoDbName !== expectedMongoDbName) {
+        failing.push("MONGODB_DB_NAME");
+      }
     }
 
     const requiredProdUrls = [
