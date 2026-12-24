@@ -620,7 +620,9 @@ export class MongoBookingRepository implements BookingRepository {
   }
 
   async setPayment(id: string, paymentStatus: BookingPaymentStatus, transactionId: string | null = null): Promise<BookingDocument | null> {
-    const { bookings } = getCollections();
+    const { bookings } = this.database
+      ? getCollections(this.database)
+      : getCollections();
     return asDoc<BookingDocument>(
       await bookings.findOneAndUpdate(
         idFilter(id),

@@ -263,6 +263,13 @@ function createPasswordChangeHandler() {
       $set: { password: newHash, updatedAt: new Date() },
     });
 
+    // Limitation: session/JWT revocation is not performed here. BetterAuth owns
+    // the `session` collection and issues stateless 15-minute JWTs containing
+    // only { id, email, role } (no session ID or password-change version), and
+    // verifyAuth does not inspect `session` or a passwordChangedAt timestamp.
+    // Deleting all `session` rows from Express would also terminate the active
+    // session without sign-out support in the client password-change flow.
+
     res.status(200).json({
       success: true,
       message: "Password changed successfully.",

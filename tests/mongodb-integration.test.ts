@@ -1,11 +1,15 @@
 import { MongoClient, type ClientSession, type Db, type Document } from "mongodb";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
-import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import request from "supertest";
+import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import { createApp } from "../src/app.js";
+import * as dbModule from "../src/config/db.js";
 import { MongoBookingRepository, MongoPackageRepository } from "../src/repositories/mongo.js";
 import { executeRollback } from "../src/scripts/migrateCategories.js";
 import { createMigrationManifest } from "../src/scripts/migrateCategories.js";
 import { validateMigrationManifest } from "../src/scripts/migrateCategories.js";
 import { AppError } from "../src/utils/AppError.js";
+import { hashPassword, verifyPassword } from "../src/utils/password.js";
 import type { CategoryDocument, ManagerSnapshot, MenuItemDocument } from "../src/domain/types.js";
 import type { CreatePackageInput } from "../src/domain/schemas.js";
 
@@ -540,5 +544,112 @@ describe("MongoDB integration: payment reservation concurrency", () => {
     const booking = await paymentDb.collection("bookings").findOne({ _id: bookingId });
     expect(booking?.paymentStatus).toBe("Unpaid");
     expect(booking?.transactionId).toBeUndefined();
+  });
+
+  it("setPayment updates the injected database instance", async () => {
+    const bookingId = new ObjectId();
+    await paymentDb.collection("bookings").insertOne({
+      _id: bookingId,
+      status: "Completed",
+      paymentStatus: "Pending",
+      transactionId: "tx-initial",
+    });
+    const repository = new MongoBookingRepository(paymentDb);
+
+    const updated = await repository.setPayment(bookingId.toHexString(), "Paid", "tx-final");
+    expect(updated?.paymentStatus).toBe("Paid");
+    expect(updated?.transactionId).toBe("tx-final");
+
+    const persisted = await paymentDb.collection("bookings").findOne({ _id: bookingId });
+    expect(persisted?.paymentStatus).toBe("Paid");
+    expect(persisted?.transactionId).toBe("tx-final");
+  });
+});
+
+describe("MongoDB integration: password-change with ObjectId userId", () => {
+  let authClient: MongoClient;
+  let authDb: Db;
+
+  beforeAll(async () => {
+    authClient = new MongoClient(testUri);
+    await authClient.connect();
+    authDb = authClient.db(`${TEST_DB_NAME}_auth`);
+    await authDb.createCollection("account").catch(() => undefined);
+  });
+
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    await authClient.close();
+  });
+
+  beforeEach(async () => {
+    await authDb.collection("account").deleteMany({});
+    vi.restoreAllMocks();
+  });
+
+  it("changes password end-to-end when account.userId is stored as an ObjectId", async () => {
+    const userId = new ObjectId();
+    const initialPassword = "OldPassword1";
+    const updatedPassword = "NewPassword2";
+    const initialHash = await hashPassword(initialPassword);
+
+    await authDb.collection("account").insertOne({
+      userId,
+      providerId: "credential",
+      password: initialHash,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const realGetCollections = dbModule.getCollections;
+    vi.spyOn(dbModule, "getCollections").mockImplementation(() => realGetCollections(authDb));
+
+    const app = createApp({
+      auth: {
+        verifyAuth: (req, _res, next) => {
+          (req as { user?: unknown }).user = {
+            id: userId.toHexString(),
+            email: "member@example.test",
+            name: "Member",
+            role: "customer",
+            isActive: true,
+          };
+          next();
+        },
+      },
+    });
+
+    const wrongRes = await request(app)
+      .patch("/api/v1/auth/password-change")
+      .send({ currentPassword: "WrongPassword1", newPassword: updatedPassword });
+    expect(wrongRes.status).toBe(400);
+    expect(wrongRes.body.code).toBe("INVALID_CURRENT_PASSWORD");
+
+    const okRes = await request(app)
+      .patch("/api/v1/auth/password-change")
+      .send({ currentPassword: initialPassword, newPassword: updatedPassword });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.success).toBe(true);
+
+    const updatedAccount = await authDb.collection("account").findOne({
+      userId,
+      providerId: "credential",
+    });
+    expect(typeof updatedAccount?.password).toBe("string");
+    expect(await verifyPassword(updatedAccount!.password as string, updatedPassword)).toBe(true);
+    expect(await verifyPassword(updatedAccount!.password as string, initialPassword)).toBe(false);
+
+    // Confirm /api/v1/users/password-change shares the same ObjectId lookup behavior.
+    const thirdPassword = "FinalPassword3";
+    const usersRouteRes = await request(app)
+      .patch("/api/v1/users/password-change")
+      .send({ currentPassword: updatedPassword, newPassword: thirdPassword });
+    expect(usersRouteRes.status).toBe(200);
+    const finalAccount = await authDb.collection("account").findOne({
+      userId,
+      providerId: "credential",
+    });
+    expect(await verifyPassword(finalAccount!.password as string, thirdPassword)).toBe(true);
+    expect(await verifyPassword(finalAccount!.password as string, updatedPassword)).toBe(false);
   });
 });
