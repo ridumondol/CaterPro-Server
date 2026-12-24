@@ -194,11 +194,14 @@ class MemoryPackages implements PackageRepository {
     limit: number;
     managerId?: string;
     includeArchived?: boolean;
+    includeHidden?: boolean;
   }): Promise<Paginated<PackageDocument>> {
     let items = [...this.store.packages];
     if (query.managerId) {
       items = items.filter((item) => item.managerId === query.managerId);
       if (!query.includeArchived) items = items.filter((item) => !item.isArchived);
+    } else if (query.includeHidden) {
+      items = items.filter((item) => !item.isArchived);
     } else {
       items = items.filter((item) => item.isActive !== false && !item.isArchived && item.isAvailable !== false);
     }

@@ -313,13 +313,15 @@ export class MongoCategoryRepository implements CategoryRepository {
 }
 
 export class MongoPackageRepository implements PackageRepository {
-  async list(query: { search?: string; category?: string; minPrice?: number; maxPrice?: number; sort?: "price_asc" | "price_desc"; featured?: boolean; page: number; limit: number; managerId?: string; includeArchived?: boolean }): Promise<Paginated<PackageDocument>> {
+  async list(query: { search?: string; category?: string; minPrice?: number; maxPrice?: number; sort?: "price_asc" | "price_desc"; featured?: boolean; page: number; limit: number; managerId?: string; includeArchived?: boolean; includeHidden?: boolean }): Promise<Paginated<PackageDocument>> {
     const { packages } = getCollections();
     const filters: AnyRecord[] = [];
 
     if (query.managerId) {
       filters.push({ managerId: query.managerId });
       if (!query.includeArchived) filters.push({ isArchived: { $ne: true } });
+    } else if (query.includeHidden) {
+      filters.push({ isArchived: { $ne: true } });
     } else {
       filters.push({ isActive: { $ne: false }, isArchived: { $ne: true }, isAvailable: { $ne: false } });
     }
