@@ -4,6 +4,12 @@ import { z } from "zod";
 dotenv.config();
 
 const LOCAL_MONGODB_URI = "mongodb://127.0.0.1:27017";
+
+function disableMongoRetryWrites(uri: string): string {
+  const normalizedUri = new URL(uri);
+  normalizedUri.searchParams.set("retryWrites", "false");
+  return normalizedUri.toString();
+}
 const LOCAL_MONGODB_DB_NAME = "caterpro_local";
 const LOCAL_SERVER_PUBLIC_URL = "http://localhost:5000";
 const DISALLOWED_PROD_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1"]);
@@ -184,6 +190,8 @@ const devEnvSchema = z.object({
     .string()
     .optional()
     .transform((value) => value?.trim().toLowerCase() === "true"),
+  STRIPE_SECRET_KEY: z.string().default(""),
+  STRIPE_WEBHOOK_SECRET: z.string().default(""),
   GEMINI_API_KEY: z.string().default(""),
   GEMINI_MODEL: z.string().default("gemini-2.5-flash"),
   SEED_ADMIN_NAME: z.string().default("CaterPro Admin"),
@@ -348,7 +356,7 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     nodeEnv: parsed.NODE_ENV,
     clientUrl: normalizedClientUrl,
     serverPublicUrl: parsed.SERVER_PUBLIC_URL,
-    mongodbUri: parsed.MONGODB_URI,
+    mongodbUri: disableMongoRetryWrites(parsed.MONGODB_URI),
     mongodbDbName: parsed.MONGODB_DB_NAME,
     betterAuthUrl: parsed.BETTER_AUTH_URL,
     betterAuthJwksUrl:
@@ -358,6 +366,8 @@ export function parseEnv(rawEnv: Record<string, string | undefined>) {
     sslczStoreId: parsed.SSLCZ_STORE_ID,
     sslczStorePasswd: parsed.SSLCZ_STORE_PASSWD,
     sslczIsLive: parsed.SSLCZ_IS_LIVE,
+    stripeSecretKey: parsed.STRIPE_SECRET_KEY,
+    stripeWebhookSecret: parsed.STRIPE_WEBHOOK_SECRET,
     geminiApiKey: parsed.GEMINI_API_KEY,
     geminiModel: parsed.GEMINI_MODEL,
     seedAdminName: parsed.SEED_ADMIN_NAME,

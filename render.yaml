@@ -20,6 +20,8 @@ services:
         sync: false
       - key: MONGODB_DB_NAME
         sync: false
+      - key: CATERPRO_DEPLOYMENT_ENV
+        sync: false
       - key: BETTER_AUTH_URL
         sync: false
       - key: BETTER_AUTH_JWKS_URL

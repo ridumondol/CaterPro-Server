@@ -56,7 +56,16 @@ export function createApp(options: CreateAppOptions = {}) {
     })
   );
   app.use(morgan(env.nodeEnv === "production" ? "combined" : "dev"));
-  app.use(express.json({ limit: "2mb" }));
+  app.use(
+    express.json({
+      limit: "2mb",
+      verify: (req, _res, buf) => {
+        if (req.url?.startsWith("/api/v1/payments/stripe/webhook")) {
+          (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+        }
+      },
+    })
+  );
   app.use(express.urlencoded({ extended: true }));
 
   app.get("/api/v1/health", (_req: Request, res: Response) => {

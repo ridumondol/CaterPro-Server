@@ -4,7 +4,7 @@ import request from "supertest";
 import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import * as dbModule from "../src/config/db.js";
-import { MongoBookingRepository, MongoPackageRepository } from "../src/repositories/mongo.js";
+import { MongoBookingRepository, MongoPackageRepository, MongoUserRepository } from "../src/repositories/mongo.js";
 import { executeRollback } from "../src/scripts/migrateCategories.js";
 import { createMigrationManifest } from "../src/scripts/migrateCategories.js";
 import { validateMigrationManifest } from "../src/scripts/migrateCategories.js";
@@ -651,5 +651,49 @@ describe("MongoDB integration: password-change with ObjectId userId", () => {
     });
     expect(await verifyPassword(finalAccount!.password as string, thirdPassword)).toBe(true);
     expect(await verifyPassword(finalAccount!.password as string, updatedPassword)).toBe(false);
+  });
+});
+
+describe("MongoDB integration: Manager credential account mapping", () => {
+  let managerClient: MongoClient;
+  let managerDb: Db;
+
+  beforeAll(async () => {
+    managerClient = new MongoClient(testUri);
+    await managerClient.connect();
+    managerDb = managerClient.db(`${TEST_DB_NAME}_manager`);
+  });
+
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    await managerClient.close();
+  });
+
+  beforeEach(async () => {
+    await managerDb.collection("user").deleteMany({});
+    await managerDb.collection("account").deleteMany({});
+    vi.restoreAllMocks();
+  });
+
+  it("stores credential accountId as the Better Auth user id and keeps password hashing compatible", async () => {
+    const realGetCollections = dbModule.getCollections;
+    vi.spyOn(dbModule, "getCollections").mockImplementation(() => realGetCollections(managerDb));
+
+    const password = "ManagerRepoPass123!";
+    const manager = await new MongoUserRepository().createManager({
+      name: "Test Manager",
+      email: "repo.manager@example.test",
+      passwordHash: await hashPassword(password),
+      businessProfile: { businessName: "Test Catering" },
+    });
+
+    const account = await managerDb.collection("account").findOne({
+      userId: manager._id,
+      providerId: "credential",
+    });
+    expect(account).not.toBeNull();
+    expect(account?.accountId).toBe(String(manager._id));
+    expect(account?.password).toBeTruthy();
+    expect(await verifyPassword(String(account?.password), password)).toBe(true);
   });
 });

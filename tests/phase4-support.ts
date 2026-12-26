@@ -587,6 +587,26 @@ export class FakeGateway implements PaymentGateway {
   queryError: Error | null = null;
   lastInitiation: PaymentGatewayInitiation | null = null;
   paymentMethod: "Stripe" | "SSLCommerz" = "SSLCommerz";
+  webhookEvent: Record<string, unknown> | null = null;
+  verifyWebhook = vi.fn(
+    (_payload: Buffer | string, signature: string): Record<string, unknown> => {
+      if (signature !== "test-signature") {
+        throw new AppError(
+          400,
+          "Invalid payment webhook signature",
+          "INVALID_WEBHOOK_SIGNATURE"
+        );
+      }
+      if (!this.webhookEvent) {
+        throw new AppError(
+          400,
+          "Invalid payment webhook payload",
+          "INVALID_WEBHOOK_PAYLOAD"
+        );
+      }
+      return this.webhookEvent;
+    }
+  );
   initiate = vi.fn(async (input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult> => {
     this.lastInitiation = input;
     if (this.failInitiation) {
@@ -656,15 +676,21 @@ export function authGuardFor(role?: UserRole, id = "user-1"): RequestHandler {
 export function createTestApp(options: {
   role?: UserRole;
   userId?: string;
+  verifyAuth?: RequestHandler;
   seed?: Partial<MemoryStore>;
   gateway?: FakeGateway;
+  gateways?: Partial<Record<"Stripe" | "SSLCommerz", FakeGateway>>;
   generator?: FakeAiGenerator;
   api?: Partial<ApiDependencies>;
 } = {}) {
   const { store, repos } = createMemoryRepositories(options.seed);
   const gateway = options.gateway ?? new FakeGateway();
   const generator = options.generator ?? new FakeAiGenerator();
-  const payments = new BookingPaymentService(repos.bookings, repos.transactions, gateway);
+  const payments = new BookingPaymentService(
+    repos.bookings,
+    repos.transactions,
+    options.gateways ?? gateway
+  );
   const assistant = new GroundedAiAssistant(generator);
   const analytics = {
     customer: vi.fn(async (id: string) => ({ scope: "customer", id })),
@@ -672,7 +698,7 @@ export function createTestApp(options: {
     admin: vi.fn(async () => ({ scope: "admin" })),
   };
   const api: ApiDependencies = { ...repos, payments, assistant, analytics, ...(options.api ?? {}) };
-  const guard = authGuardFor(options.role, options.userId);
+  const guard = options.verifyAuth ?? authGuardFor(options.role, options.userId);
 
   return {
     app: createApp({ auth: { verifyAuth: guard }, api }),

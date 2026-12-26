@@ -145,7 +145,97 @@ export function createPaymentRouter(
     })
   );
 
+  router.post(
+    "/stripe/webhook",
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+      const header = req.headers["stripe-signature"];
+      const signature = Array.isArray(header) ? header[0] ?? "" : header ?? "";
+      if (!rawBody || !signature) {
+        logIpn("error", "stripe.webhook.malformed", null, 400, "INVALID_WEBHOOK_SIGNATURE");
+        res.status(400).json({
+          success: false,
+          received: false,
+          code: "INVALID_WEBHOOK_SIGNATURE",
+          message: "Payment callback could not be verified",
+        });
+        return;
+      }
+      try {
+        const result = await deps.payments.handleStripeWebhook(rawBody, signature);
+        const paid = result.transaction?.status === "Paid";
+        logIpn(
+          "info",
+          result.processed
+            ? result.alreadyPaid
+              ? "stripe.webhook.already_paid"
+              : "stripe.webhook.processed"
+            : "stripe.webhook.ignored",
+          result.transaction?.transactionId ?? null,
+          200,
+          "OK"
+        );
+        res.status(200).json({
+          success: true,
+          received: true,
+          verified: paid,
+          message: result.processed
+            ? result.alreadyPaid
+              ? "Payment was already verified"
+              : paid
+                ? "Payment verified"
+                : "Payment callback processed"
+            : "Webhook received",
+          data:
+            result.transaction && result.booking
+              ? {
+                  transaction: serializeTransaction(result.transaction),
+                  booking: serializeBooking(result.booking),
+                }
+              : undefined,
+        });
+      } catch (error) {
+        const failure = classifyIpnFailure(error);
+        logIpn("error", "stripe.webhook.failed", null, failure.status, failure.code);
+        if (failure.status === 500) {
+          res.status(500).json({
+            success: false,
+            received: false,
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Internal server error",
+            requestId: randomUUID(),
+          });
+          return;
+        }
+        const temporary = failure.status === 503;
+        res.status(failure.status).json({
+          success: false,
+          received: false,
+          code: temporary
+            ? "IPN_TEMPORARY_FAILURE"
+            : failure.code === "INVALID_WEBHOOK_SIGNATURE"
+              ? "INVALID_WEBHOOK_SIGNATURE"
+              : "IPN_VERIFICATION_FAILED",
+          message: temporary
+            ? "Payment callback could not be completed"
+            : "Payment callback could not be verified",
+        });
+      }
+    })
+  );
+
   router.use(authGuard);
+
+  router.get(
+    "/gateways",
+    requireRole("customer"),
+    asyncHandler(async (_req, res: Response) => {
+      res.status(200).json({
+        success: true,
+        data: { items: deps.payments.listGateways() },
+      });
+    })
+  );
 
   router.post(
     "/initiate",
@@ -153,8 +243,8 @@ export function createPaymentRouter(
     validateRequest(initiatePaymentSchema),
     asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
       const actor = currentUser(req);
-      const { bookingId } = req.body as ReturnType<typeof initiatePaymentSchema.parse>;
-      const result = await deps.payments.initiate(actor, bookingId);
+      const { bookingId, gateway } = req.body as ReturnType<typeof initiatePaymentSchema.parse>;
+      const result = await deps.payments.initiate(actor, bookingId, gateway);
       res.status(200).json({
         success: true,
         message: result.reused ? "Existing payment session returned" : "Payment session created",

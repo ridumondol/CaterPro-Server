@@ -4,6 +4,7 @@ import { env } from "../src/config/env.js";
 import { BookingPaymentService } from "../src/services/payment.service.js";
 import { AppError } from "../src/utils/AppError.js";
 import {
+  FakeGateway,
   createTestApp,
   makeBooking,
   makeCategory,
@@ -71,6 +72,7 @@ describe("Phase 4 pay-after-completion initiation", () => {
     );
     expect(store.bookings[0].paymentStatus).toBe("Pending");
     expect(store.transactions).toHaveLength(1);
+    expect(res.body.data.transaction.customerName).toBe("Customer One");
   });
 
   it("blocks advance payments and client-supplied amounts", async () => {
@@ -83,10 +85,16 @@ describe("Phase 4 pay-after-completion initiation", () => {
     const tampered = await initiate(pendingEvent.app, { amount: 1, totalAmount: 1 });
     expect(tampered.status).toBe(400);
 
-    const unsupportedGateway = await initiate(setup("customer").app, {
-      gateway: "stripe",
+    const unknownGateway = await initiate(setup("customer").app, {
+      gateway: "paypal",
     });
-    expect(unsupportedGateway.status).toBe(400);
+    expect(unknownGateway.status).toBe(400);
+
+    const unconfiguredStripe = await initiate(setup("customer").app, {
+      gateway: "Stripe",
+    });
+    expect(unconfiguredStripe.status).toBe(503);
+    expect(unconfiguredStripe.body.code).toBe("PAYMENT_NOT_CONFIGURED");
   });
 
   it("enforces customer ownership and authentication", async () => {
@@ -104,7 +112,7 @@ describe("Phase 4 pay-after-completion initiation", () => {
   });
 
   it("reuses an active pending session instead of creating duplicates", async () => {
-    const { app, store } = setup("customer");
+    const { app, store, gateway } = setup("customer");
 
     const first = await initiate(app);
     const second = await initiate(app);
@@ -112,7 +120,40 @@ describe("Phase 4 pay-after-completion initiation", () => {
     expect(second.status).toBe(200);
     expect(second.body.message).toContain("Existing");
     expect(second.body.data.transaction.transactionId).toBe(first.body.data.transaction.transactionId);
+    expect(second.body.data.gatewayUrl).toBe(first.body.data.gatewayUrl);
+    expect(gateway.initiate).toHaveBeenCalledTimes(1);
     expect(store.transactions).toHaveLength(1);
+  });
+
+  it("returns a conflict while a pending transaction has no checkout URL yet", async () => {
+    const { app, store, gateway, booking } = setup("customer");
+    booking.paymentStatus = "Pending";
+    booking.transactionId = "CPTX-IN-PROGRESS";
+    store.bookings[0].paymentStatus = "Pending";
+    store.bookings[0].transactionId = "CPTX-IN-PROGRESS";
+    store.transactions.push({
+      _id: "tx-in-progress",
+      transactionId: "CPTX-IN-PROGRESS",
+      bookingId: "booking-completed",
+      bookingCode: booking.bookingCode,
+      customerId: "customer-1",
+      customerName: booking.customerName,
+      managerId: "manager-1",
+      amount: 12000,
+      currency: "BDT",
+      paymentMethod: "SSLCommerz",
+      status: "Pending",
+      gatewayUrl: "",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const res = await initiate(app);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("PAYMENT_INITIATION_IN_PROGRESS");
+    expect(gateway.initiate).not.toHaveBeenCalled();
+    expect(store.transactions).toHaveLength(1);
+    expect(store.bookings[0].paymentStatus).toBe("Pending");
   });
 
   it("allows only one concurrent payment initiation for a booking", async () => {
@@ -159,8 +200,16 @@ describe("Phase 4 pay-after-completion initiation", () => {
     ctx.gateway.failInitiation = true;
     const res = await initiate(ctx.app);
     expect(res.status).toBe(502);
-    expect(ctx.store.transactions[0].status).toBe("Failed");
+    expect(ctx.store.transactions).toHaveLength(1);
+    expect(ctx.store.transactions[0]).toMatchObject({
+      customerName: "Customer One",
+      status: "Failed",
+      failureReason: "Payment gateway rejected the payment request",
+    });
     expect(ctx.store.bookings[0].paymentStatus).toBe("Failed");
+    expect(ctx.store.bookings[0].transactionId).toBe(
+      ctx.store.transactions[0].transactionId
+    );
   });
 
   it("builds callback URLs from SERVER_PUBLIC_URL and the first CLIENT_URL entry", async () => {
@@ -186,13 +235,25 @@ describe("Phase 4 pay-after-completion initiation", () => {
       const input = ctx.gateway.lastInitiation;
       expect(input).not.toBeNull();
       const transactionId = input!.transactionId;
-      const encodedId = encodeURIComponent(transactionId);
       expect(input).toMatchObject({
         ipnUrl: "https://api.example.invalid/api/v1/payments/sslcommerz/ipn",
-        successUrl: "https://app.example.invalid/payments/success?bookingId=booking-completed",
-        failUrl: "https://app.example.invalid/payments/failure?bookingId=booking-completed",
-        cancelUrl: "https://app.example.invalid/payments/cancel?bookingId=booking-completed",
       });
+
+      for (const [field, outcome] of [
+        ["successUrl", "success"],
+        ["failUrl", "failure"],
+        ["cancelUrl", "cancel"],
+      ] as const) {
+        const url = new URL(input![field]);
+        expect(url.origin).toBe("https://app.example.invalid");
+        expect(url.pathname).toBe("/api/payments/return");
+        expect(Object.fromEntries(url.searchParams)).toEqual({
+          payment: outcome,
+          bookingId: "booking-completed",
+          gateway: "SSLCommerz",
+          tran_id: transactionId,
+        });
+      }
     } finally {
       Object.assign(env, original);
     }
@@ -801,6 +862,335 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
       if (previousStorePassword === undefined) delete process.env.SSLCZ_STORE_PASSWD;
       else process.env.SSLCZ_STORE_PASSWD = previousStorePassword;
     }
+  });
+});
+
+describe("Phase 4 multi-gateway payments (SSLCommerz and Stripe)", () => {
+  function setupMulti(sslConfigured = true, stripeConfigured = true) {
+    const booking = completedBooking();
+    const sslGateway = new FakeGateway();
+    sslGateway.paymentMethod = "SSLCommerz";
+    sslGateway.configured = sslConfigured;
+    const stripeGateway = new FakeGateway();
+    stripeGateway.paymentMethod = "Stripe";
+    stripeGateway.configured = stripeConfigured;
+    const ctx = createTestApp({
+      role: "customer",
+      userId: "customer-1",
+      seed: { categories: [category], packages: [pkg], bookings: [booking] },
+      gateways: { SSLCommerz: sslGateway, Stripe: stripeGateway },
+    });
+    return { ...ctx, booking, sslGateway, stripeGateway };
+  }
+
+  it("lists gateway availability for the customer", async () => {
+    const ctx = setupMulti(true, false);
+    const res = await request(ctx.app).get("/api/v1/payments/gateways");
+    expect(res.status).toBe(200);
+    expect(res.body.data.items).toEqual([
+      expect.objectContaining({ method: "SSLCommerz", available: true }),
+      expect.objectContaining({ method: "Stripe", available: false }),
+    ]);
+
+    const manager = createTestApp({ role: "manager", userId: "manager-1" });
+    const forbidden = await request(manager.app).get("/api/v1/payments/gateways");
+    expect(forbidden.status).toBe(403);
+  });
+
+  it("initiates Stripe checkout when Stripe is selected and configured", async () => {
+    const ctx = setupMulti();
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "stripe" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.transaction).toMatchObject({
+      amount: 12000,
+      currency: "BDT",
+      paymentMethod: "Stripe",
+      status: "Pending",
+    });
+    expect(ctx.stripeGateway.lastInitiation).not.toBeNull();
+    expect(ctx.sslGateway.lastInitiation).toBeNull();
+    expect(ctx.stripeGateway.lastInitiation?.successUrl).toContain(
+      "gateway=Stripe"
+    );
+    expect(ctx.stripeGateway.lastInitiation?.successUrl).toContain(
+      "session_id={CHECKOUT_SESSION_ID}"
+    );
+    expect(ctx.stripeGateway.lastInitiation?.ipnUrl).toBe(
+      `${env.serverPublicUrl}/api/v1/payments/stripe/webhook`
+    );
+  });
+
+  it("falls back to Stripe when SSLCommerz is not configured", async () => {
+    const ctx = setupMulti(false, true);
+    const res = await initiate(ctx.app);
+    expect(res.status).toBe(200);
+    expect(res.body.data.transaction.paymentMethod).toBe("Stripe");
+    expect(ctx.stripeGateway.lastInitiation).not.toBeNull();
+  });
+
+  it("reuses a pending Stripe session when Stripe is requested again", async () => {
+    const ctx = setupMulti();
+    const first = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    const second = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(second.body.message).toContain("Existing");
+    expect(second.body.data.transaction.transactionId).toBe(
+      first.body.data.transaction.transactionId
+    );
+    expect(ctx.store.transactions).toHaveLength(1);
+    expect(ctx.stripeGateway.initiate).toHaveBeenCalledTimes(1);
+  });
+
+  it("supersedes a pending session on another gateway and creates a new checkout", async () => {
+    const ctx = setupMulti();
+    const first = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    const second = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "SSLCommerz" });
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(second.body.message).toBe("Payment session created");
+    expect(second.body.data.transaction.paymentMethod).toBe("SSLCommerz");
+    expect(second.body.data.transaction.transactionId).not.toBe(
+      first.body.data.transaction.transactionId
+    );
+    expect(ctx.store.transactions).toHaveLength(2);
+    expect(ctx.store.transactions[0]).toMatchObject({
+      status: "Failed",
+      paymentMethod: "Stripe",
+      failureReason: "Superseded by a new payment attempt",
+    });
+    expect(ctx.store.transactions[1]).toMatchObject({
+      status: "Pending",
+      paymentMethod: "SSLCommerz",
+      customerName: "Customer One",
+    });
+    expect(ctx.sslGateway.initiate).toHaveBeenCalledTimes(1);
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Pending");
+    expect(ctx.store.bookings[0].transactionId).toBe(
+      second.body.data.transaction.transactionId
+    );
+  });
+
+  it("uses the client return endpoint for Stripe callbacks", async () => {
+    const ctx = setupMulti();
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    expect(res.status).toBe(200);
+    const input = ctx.stripeGateway.lastInitiation!;
+    const success = new URL(input.successUrl);
+    expect(success.pathname).toBe("/api/payments/return");
+    expect(success.searchParams.get("payment")).toBe("success");
+    expect(success.searchParams.get("gateway")).toBe("Stripe");
+    expect(success.searchParams.get("session_id")).toBe("{CHECKOUT_SESSION_ID}");
+
+    for (const [field, outcome] of [
+      ["failUrl", "failure"],
+      ["cancelUrl", "cancel"],
+    ] as const) {
+      const url = new URL(input[field]);
+      expect(url.pathname).toBe("/api/payments/return");
+      expect(url.searchParams.get("payment")).toBe(outcome);
+      expect(url.searchParams.get("gateway")).toBe("Stripe");
+      expect(url.searchParams.has("session_id")).toBe(false);
+    }
+  });
+
+  it("verifies a Stripe transaction through the Stripe gateway only", async () => {
+    const ctx = setupMulti();
+    const initiated = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    expect(initiated.status).toBe(200);
+    const transactionId = initiated.body.data.transaction.transactionId as string;
+
+    const verified = await request(ctx.app)
+      .post("/api/v1/payments/verify")
+      .send({ transactionId, valId: "cs_test_session" });
+
+    expect(verified.status).toBe(200);
+    expect(ctx.stripeGateway.validate).toHaveBeenCalledWith("cs_test_session");
+    expect(ctx.sslGateway.validate).not.toHaveBeenCalled();
+    expect(ctx.store.transactions[0].status).toBe("Paid");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Paid");
+
+    const repeated = await request(ctx.app)
+      .post("/api/v1/payments/verify")
+      .send({ transactionId, valId: "cs_test_session" });
+    expect(repeated.status).toBe(200);
+    expect(repeated.body.message).toContain("already");
+    expect(ctx.stripeGateway.validate).toHaveBeenCalledTimes(1);
+    expect(ctx.store.transactions).toHaveLength(1);
+  });
+
+  it("records a failed Stripe attempt when gateway initiation fails", async () => {
+    const ctx = setupMulti();
+    ctx.stripeGateway.failInitiation = true;
+    const res = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+
+    expect(res.status).toBe(502);
+    expect(ctx.store.transactions).toHaveLength(1);
+    expect(ctx.store.transactions[0]).toMatchObject({
+      paymentMethod: "Stripe",
+      status: "Failed",
+    });
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Failed");
+    expect(ctx.sslGateway.lastInitiation).toBeNull();
+  });
+
+  it("verifies Stripe webhooks after signature verification and prevents duplicates", async () => {
+    const ctx = setupMulti();
+    const initiated = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    const transactionId = initiated.body.data.transaction.transactionId as string;
+    ctx.stripeGateway.webhookEvent = {
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_test_webhook",
+          client_reference_id: transactionId,
+          metadata: { transactionId },
+        },
+      },
+    };
+
+    const webhook = await request(ctx.app)
+      .post("/api/v1/payments/stripe/webhook")
+      .set("stripe-signature", "test-signature")
+      .send(ctx.stripeGateway.webhookEvent);
+    expect(webhook.status).toBe(200);
+    expect(webhook.body.received).toBe(true);
+    expect(webhook.body.verified).toBe(true);
+    expect(ctx.stripeGateway.validate).toHaveBeenCalledWith("cs_test_webhook");
+    expect(ctx.sslGateway.validate).not.toHaveBeenCalled();
+    expect(ctx.store.transactions[0].status).toBe("Paid");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Paid");
+
+    const repeated = await request(ctx.app)
+      .post("/api/v1/payments/stripe/webhook")
+      .set("stripe-signature", "test-signature")
+      .send(ctx.stripeGateway.webhookEvent);
+    expect(repeated.status).toBe(200);
+    expect(repeated.body.message).toContain("already");
+    expect(ctx.stripeGateway.validate).toHaveBeenCalledTimes(1);
+    expect(ctx.store.transactions).toHaveLength(1);
+  });
+
+  it("rejects Stripe webhooks with an invalid signature without changing state", async () => {
+    const ctx = setupMulti();
+    const initiated = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    const transactionId = initiated.body.data.transaction.transactionId as string;
+    ctx.stripeGateway.webhookEvent = {
+      type: "checkout.session.completed",
+      data: { object: { id: "cs_test_forged", client_reference_id: transactionId } },
+    };
+
+    const webhook = await request(ctx.app)
+      .post("/api/v1/payments/stripe/webhook")
+      .set("stripe-signature", "forged-signature")
+      .send(ctx.stripeGateway.webhookEvent);
+    expect(webhook.status).toBe(400);
+    expect(webhook.body.code).toBe("INVALID_WEBHOOK_SIGNATURE");
+    expect(ctx.stripeGateway.validate).not.toHaveBeenCalled();
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Pending");
+  });
+
+  it("waits for async_payment_succeeded for delayed Stripe payment methods", async () => {
+    const ctx = setupMulti();
+    const initiated = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    const transactionId = initiated.body.data.transaction.transactionId as string;
+
+    ctx.stripeGateway.webhookEvent = {
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_test_async",
+          client_reference_id: transactionId,
+          payment_status: "unpaid",
+        },
+      },
+    };
+    const pending = await request(ctx.app)
+      .post("/api/v1/payments/stripe/webhook")
+      .set("stripe-signature", "test-signature")
+      .send(ctx.stripeGateway.webhookEvent);
+    expect(pending.status).toBe(200);
+    expect(pending.body.verified).toBe(false);
+    expect(ctx.stripeGateway.validate).not.toHaveBeenCalled();
+    expect(ctx.store.transactions[0].status).toBe("Pending");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Pending");
+
+    ctx.stripeGateway.webhookEvent = {
+      type: "checkout.session.async_payment_succeeded",
+      data: {
+        object: {
+          id: "cs_test_async",
+          client_reference_id: transactionId,
+          payment_status: "paid",
+        },
+      },
+    };
+    const paid = await request(ctx.app)
+      .post("/api/v1/payments/stripe/webhook")
+      .set("stripe-signature", "test-signature")
+      .send(ctx.stripeGateway.webhookEvent);
+    expect(paid.status).toBe(200);
+    expect(paid.body.verified).toBe(true);
+    expect(ctx.stripeGateway.validate).toHaveBeenCalledWith("cs_test_async");
+    expect(ctx.store.transactions[0].status).toBe("Paid");
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Paid");
+  });
+
+  it("marks a pending Stripe transaction Failed on checkout expiry so the customer can retry", async () => {
+    const ctx = setupMulti();
+    const initiated = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    const transactionId = initiated.body.data.transaction.transactionId as string;
+    ctx.stripeGateway.webhookEvent = {
+      type: "checkout.session.expired",
+      data: { object: { id: "cs_test_expired", client_reference_id: transactionId } },
+    };
+
+    const webhook = await request(ctx.app)
+      .post("/api/v1/payments/stripe/webhook")
+      .set("stripe-signature", "test-signature")
+      .send(ctx.stripeGateway.webhookEvent);
+    expect(webhook.status).toBe(200);
+    expect(webhook.body.verified).toBe(false);
+    expect(ctx.store.transactions[0].status).toBe("Failed");
+    expect(ctx.store.transactions[0].failureReason).toBe(
+      "Stripe checkout session expired"
+    );
+    expect(ctx.store.bookings[0].paymentStatus).toBe("Failed");
+
+    const retry = await request(ctx.app)
+      .post("/api/v1/payments/initiate")
+      .send({ bookingId: "booking-completed", gateway: "Stripe" });
+    expect(retry.status).toBe(200);
+    expect(retry.body.data.transaction.status).toBe("Pending");
+    expect(ctx.store.transactions).toHaveLength(2);
   });
 });
 

@@ -5,6 +5,15 @@ import type {
   TransactionDocument,
 } from "./types.js";
 
+export type PaymentMethod = "Stripe" | "SSLCommerz";
+
+export interface PaymentGatewayInfo {
+  method: PaymentMethod;
+  name: string;
+  available: boolean;
+  description: string;
+}
+
 export interface PaymentGatewayInitiation {
   transactionId: string;
   amount: number;
@@ -40,11 +49,14 @@ export interface PaymentGatewayTransaction {
 }
 
 export interface PaymentGateway {
+  readonly method?: PaymentMethod;
   isConfigured(): boolean;
   initiate(input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult>;
   validate(valId: string): Promise<PaymentGatewayValidation>;
   queryTransaction(transactionId: string): Promise<PaymentGatewayTransaction | null>;
   baseUrl(): string;
+  /** Optional: verify and parse an inbound gateway webhook/callback payload. */
+  verifyWebhook?(payload: Buffer | string, signature: string): Record<string, unknown>;
 }
 
 export interface PaymentInitiationResult {
@@ -60,14 +72,31 @@ export interface PaymentVerificationResult {
   alreadyPaid: boolean;
 }
 
+export interface PaymentWebhookResult {
+  received: boolean;
+  processed: boolean;
+  transaction?: TransactionDocument;
+  booking?: BookingDocument;
+  alreadyPaid?: boolean;
+}
+
 export interface PaymentService {
-  initiate(actor: AuthenticatedUser, bookingId: string): Promise<PaymentInitiationResult>;
+  listGateways(): PaymentGatewayInfo[];
+  initiate(
+    actor: AuthenticatedUser,
+    bookingId: string,
+    method?: PaymentMethod
+  ): Promise<PaymentInitiationResult>;
   verify(
     actor: AuthenticatedUser,
     transactionId: string,
     valId?: string
   ): Promise<PaymentVerificationResult>;
   handleIpn(payload: Record<string, unknown>): Promise<PaymentVerificationResult>;
+  handleStripeWebhook(
+    payload: Buffer | string,
+    signature: string
+  ): Promise<PaymentWebhookResult>;
 }
 
 export interface AiAssistantResult {

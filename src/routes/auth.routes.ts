@@ -42,15 +42,16 @@ const updateProfileSchema = z
   })
   .strict();
 
-const changePasswordSchema = z
+export const changePasswordSchema = z
   .object({
-    currentPassword: z.string().trim().min(1, "Current password is required"),
+    // Passwords are never trimmed: whitespace can be part of a credential.
+    currentPassword: z.string().min(1, "Current password is required"),
     newPassword: z
       .string()
-      .trim()
-      .min(6, "New password must be at least 6 characters")
-      .regex(/[a-z]/, "New password must contain at least one lowercase letter")
-      .regex(/[A-Z]/, "New password must contain at least one uppercase letter"),
+      .min(8, "New password must be at least 8 characters")
+      .max(128, "New password must be 128 characters or fewer")
+      .regex(/[a-zA-Z]/, "New password must contain a letter")
+      .regex(/[0-9]/, "New password must contain a number"),
   })
   .strict();
 
@@ -263,12 +264,13 @@ function createPasswordChangeHandler() {
       $set: { password: newHash, updatedAt: new Date() },
     });
 
-    // Limitation: session/JWT revocation is not performed here. BetterAuth owns
-    // the `session` collection and issues stateless 15-minute JWTs containing
-    // only { id, email, role } (no session ID or password-change version), and
+    // Limitation (F-09): changing the password does not revoke existing
+    // sessions or previously issued JWTs. BetterAuth owns the `session`
+    // collection and issues stateless 15-minute JWTs containing only
+    // { id, email, role } (no session ID or password-change version), and
     // verifyAuth does not inspect `session` or a passwordChangedAt timestamp.
-    // Deleting all `session` rows from Express would also terminate the active
-    // session without sign-out support in the client password-change flow.
+    // Full revocation requires a coordinated BetterAuth/Express session-version
+    // design and a sign-out flow in the client password-change UI.
 
     res.status(200).json({
       success: true,

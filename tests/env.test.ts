@@ -23,10 +23,26 @@ describe("Server environment validation", () => {
     expect(parsed.port).toBe(5000);
     expect(parsed.clientUrl).toBe("http://localhost:3000");
     expect(parsed.serverPublicUrl).toBe("http://localhost:5000");
-    expect(parsed.mongodbUri).toBe("mongodb://127.0.0.1:27017");
+    expect(parsed.mongodbUri).toBe("mongodb://127.0.0.1:27017?retryWrites=false");
     expect(parsed.mongodbDbName).toBe("caterpro_local");
     expect(parsed.betterAuthUrl).toBe("http://localhost:3000");
     expect(parsed.betterAuthJwksUrl).toBe("http://localhost:3000/api/auth/jwks");
+  });
+
+  it("disables retryable writes while preserving MongoDB URI parameters and credentials", () => {
+    const parsed = parseEnv({
+      NODE_ENV: "development",
+      MONGODB_URI:
+        "mongodb+srv://user:password@cluster.example.invalid/caterpro?retryWrites=true&w=majority&appName=CaterPro",
+    });
+    const uri = new URL(parsed.mongodbUri);
+
+    expect(uri.username).toBe("user");
+    expect(uri.password).toBe("password");
+    expect(uri.pathname).toBe("/caterpro");
+    expect(uri.searchParams.get("w")).toBe("majority");
+    expect(uri.searchParams.get("appName")).toBe("CaterPro");
+    expect(uri.searchParams.getAll("retryWrites")).toEqual(["false"]);
   });
 
   it("derives development verification settings from the canonical auth origin", () => {

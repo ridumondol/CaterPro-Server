@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import request from "supertest";
 import { createApp } from "../src/app.js";
+import { changePasswordSchema } from "../src/routes/auth.routes.js";
 import { createTestApp, makeCategory, makePackage, makeUser } from "./phase4-support.js";
 
 describe("Admin packages listing and password-change route wiring", () => {
@@ -74,5 +75,78 @@ describe("Admin packages listing and password-change route wiring", () => {
     expect(userBad.status).toBe(400);
     expect(authBad.body.code).toBe("VALIDATION_ERROR");
     expect(userBad.body.code).toBe("VALIDATION_ERROR");
+
+    const rejectedPayloads = [
+      { currentPassword: "", newPassword: "Abcd 123" },
+      { currentPassword: "old", newPassword: "abcdefgh" },
+      { currentPassword: "old", newPassword: "12345678" },
+      { currentPassword: "old", newPassword: "abc1234" },
+      { currentPassword: "old", newPassword: "a1" + "x".repeat(127) },
+    ];
+    for (const payload of rejectedPayloads) {
+      const authRejected = await request(authedApp)
+        .patch("/api/v1/auth/password-change")
+        .send(payload);
+      const userRejected = await request(authedApp)
+        .patch("/api/v1/users/password-change")
+        .send(payload);
+      expect(authRejected.status).toBe(400);
+      expect(userRejected.status).toBe(400);
+      expect(authRejected.body.code).toBe("VALIDATION_ERROR");
+      expect(userRejected.body.code).toBe("VALIDATION_ERROR");
+    }
+  });
+
+  it("validates password-change policy without trimming and preserves password whitespace", () => {
+    const strong = "Abcd 123";
+    const parsed = changePasswordSchema.parse({
+      currentPassword: "  old password  ",
+      newPassword: ` ${strong} `,
+    });
+    expect(parsed.currentPassword).toBe("  old password  ");
+    expect(parsed.newPassword).toBe(` ${strong} `);
+
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: "   ",
+        newPassword: strong,
+      }).success
+    ).toBe(true);
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: "",
+        newPassword: strong,
+      }).success
+    ).toBe(false);
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: "old",
+        newPassword: "abcdefgh",
+      }).success
+    ).toBe(false);
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: "old",
+        newPassword: "12345678",
+      }).success
+    ).toBe(false);
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: "old",
+        newPassword: "Abcd 123",
+      }).success
+    ).toBe(true);
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: "old",
+        newPassword: "a1" + "x".repeat(126),
+      }).success
+    ).toBe(true);
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: "old",
+        newPassword: "a1" + "x".repeat(127),
+      }).success
+    ).toBe(false);
   });
 });

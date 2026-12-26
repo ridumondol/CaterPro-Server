@@ -188,7 +188,7 @@ export class MongoUserRepository implements UserRepository {
     await users.insertOne(user);
     try {
       await accounts.insertOne({
-        accountId: email,
+        accountId: userId.toHexString(),
         providerId: "credential",
         userId,
         password: input.passwordHash,
@@ -370,6 +370,63 @@ export class MongoPackageRepository implements PackageRepository {
     menuItems: MenuItemDocument[];
   }, session?: ClientSession, db?: Db): Promise<PackageDocument> {
     const { packages } = getCollections(db);
+    const buildDocument = (): PackageDocument => {
+      const now = new Date();
+      return {
+        _id: new ObjectId(),
+        managerId: input.manager.id,
+        manager: input.manager,
+        categoryId: String(input.category._id),
+        categoryName: input.category.name,
+        categorySlug: input.category.slug,
+        name: input.fields.name,
+        description: input.fields.description,
+        image: input.fields.image ?? null,
+        images: input.fields.additionalImages ?? [],
+        pricePerPerson: input.fields.pricePerPerson,
+        minimumGuests: input.fields.minimumGuests,
+        menuItems: normalizeMenu(input.menuItems),
+        additionalInformation: input.fields.additionalInformation ?? "",
+        isAvailable: input.fields.isAvailable,
+        isActive: true,
+        isArchived: false,
+        isFeatured: input.fields.isFeatured,
+        createdAt: now,
+        updatedAt: now,
+      };
+    };
+
+    const driverSupportsTransactions = (
+      session as unknown as { supportsTransactions?: () => boolean } | undefined
+    )?.supportsTransactions;
+    let transactionsSupported =
+      typeof driverSupportsTransactions === "function"
+        ? driverSupportsTransactions.call(session)
+        : null;
+
+    if (transactionsSupported === null) {
+      const dbToCheck = db ?? getDb();
+      if (typeof dbToCheck.admin === "function") {
+        const hello = (await dbToCheck.admin().command({ hello: 1 })) as Record<string, unknown>;
+        transactionsSupported =
+          Boolean(hello.setName) ||
+          hello.msg === "isdbgrid" ||
+          hello.serviceId !== undefined;
+      } else {
+        // Unit-test doubles without topology metadata keep the transactional path.
+        transactionsSupported = true;
+      }
+    }
+
+    // Standalone MongoDB deployments do not support multi-document transactions.
+    // The package insert is a single atomic document write, so use it directly
+    // there instead of opening a session/transaction that the server rejects.
+    if (!transactionsSupported) {
+      const doc = buildDocument();
+      await packages.insertOne(doc as unknown as AnyRecord);
+      return doc;
+    }
+
     const sessionToUse = session ?? (await startSession());
     try {
       return await sessionToUse.withTransaction(async () => {
@@ -385,29 +442,7 @@ export class MongoPackageRepository implements PackageRepository {
           throw new AppError(409, "Category is locked by a concurrent rollback; cannot create package", "CATEGORY_LOCKED_FOR_ROLLBACK");
         }
         try {
-          const now = new Date();
-          const doc: PackageDocument = {
-            _id: new ObjectId(),
-            managerId: input.manager.id,
-            manager: input.manager,
-            categoryId: String(input.category._id),
-            categoryName: input.category.name,
-            categorySlug: input.category.slug,
-            name: input.fields.name,
-            description: input.fields.description,
-            image: input.fields.image ?? null,
-            images: input.fields.additionalImages ?? [],
-            pricePerPerson: input.fields.pricePerPerson,
-            minimumGuests: input.fields.minimumGuests,
-            menuItems: normalizeMenu(input.menuItems),
-            additionalInformation: input.fields.additionalInformation ?? "",
-            isAvailable: input.fields.isAvailable,
-            isActive: true,
-            isArchived: false,
-            isFeatured: input.fields.isFeatured,
-            createdAt: now,
-            updatedAt: now,
-          };
+          const doc = buildDocument();
           await packages.insertOne(doc as unknown as AnyRecord, { session: sessionToUse });
           return doc;
         } finally {

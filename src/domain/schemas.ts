@@ -146,6 +146,17 @@ export const bookingQuerySchema = pageQuerySchema.extend({
 export const initiatePaymentSchema = z
   .object({
     bookingId: z.string().trim().min(1),
+    gateway: z
+      .preprocess(
+        (value) =>
+          typeof value === "string" ? value.trim().toLowerCase() : value,
+        z
+          .enum(["sslcommerz", "stripe"])
+          .transform((value) =>
+            value === "stripe" ? ("Stripe" as const) : ("SSLCommerz" as const)
+          )
+      )
+      .optional(),
   })
   .strict();
 

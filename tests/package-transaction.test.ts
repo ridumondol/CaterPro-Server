@@ -105,6 +105,33 @@ describe("MongoPackageRepository.create transaction safety", () => {
     expect(locksDocs).toHaveLength(0);
   });
 
+  it("creates a package directly on standalone deployments that do not support transactions", async () => {
+    const standaloneDb = {
+      collection: (name: string) => {
+        if (name === "packages") return mockCollection(
+          async (doc: Document) => { packagesDocs.push(doc); return { acknowledged: true, insertedId: doc._id }; },
+          packagesDocs,
+        );
+        return mockCollection(async () => ({}), []);
+      },
+      admin: () => ({ command: async () => ({ ok: 1, setName: undefined }) }),
+    };
+    vi.mocked(mockGetDb).mockImplementation(() => standaloneDb as never);
+    vi.mocked(mockStartSession).mockClear();
+
+    const repo = new MongoPackageRepository();
+    const result = await repo.create(
+      { manager, category, fields: packageInput, menuItems: [] },
+      undefined,
+      standaloneDb as never,
+    );
+
+    expect(result.name).toBe("Wedding Package");
+    expect(packagesDocs).toHaveLength(1);
+    expect(locksDocs).toHaveLength(0);
+    expect(mockStartSession).not.toHaveBeenCalled();
+  });
+
   it("refuses package creation when the category lock is held (E11000 concurrent lock)", async () => {
     // Simulate a lock already held by a concurrent rollback: insertOne throws E11000.
     const heldLocksDocs: Document[] = [];

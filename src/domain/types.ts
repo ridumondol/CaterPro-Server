@@ -133,6 +133,7 @@ export interface TransactionDocument {
   bookingId: string;
   bookingCode: string;
   customerId: string;
+  customerName?: string;
   managerId: string;
   amount: number;
   currency: "BDT";

@@ -136,6 +136,7 @@ export function serializeTransaction(transaction: TransactionDocument) {
     bookingId: transaction.bookingId,
     bookingCode: transaction.bookingCode,
     customerId: transaction.customerId,
+    customerName: transaction.customerName ?? "",
     managerId: transaction.managerId,
     amount: transaction.amount,
     currency: transaction.currency,
