@@ -639,8 +639,8 @@ export class MongoBookingRepository implements BookingRepository {
       {
         $and: [
           idFilter(id),
-          { status: "Completed" },
-          { paymentStatus: { $nin: ["Pending", "Paid"] } },
+          { status: { $in: ["Confirmed", "Preparation", "In Progress", "Completed"] } },
+          { paymentStatus: { $nin: ["Pending", "Paid", "Refunded"] } },
         ],
       } as Filter<AnyRecord>,
       {

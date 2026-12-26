@@ -416,9 +416,10 @@ class MemoryBookings implements BookingRepository {
     const booking = await this.findById(id);
     if (
       !booking ||
-      booking.status !== "Completed" ||
+      !["Confirmed", "Preparation", "In Progress", "Completed"].includes(booking.status) ||
       booking.paymentStatus === "Pending" ||
-      booking.paymentStatus === "Paid"
+      booking.paymentStatus === "Paid" ||
+      booking.paymentStatus === "Refunded"
     ) {
       return false;
     }

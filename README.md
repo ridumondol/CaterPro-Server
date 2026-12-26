@@ -13,7 +13,7 @@ https://caterpro-server.onrender.com
 - Public catalogue search, category/price filters, sorting, featured filter, and pagination.
 - Booking requests with totals calculated on the server and stored price/menu/manager snapshots.
 - Manager accept/reject and `Confirmed → Preparation → In Progress → Completed` workflow.
-- SSLCommerz pay-after-completion initiation, gateway-side validation, duplicate-payment prevention, and transaction history. Manual payment status changes are rejected.
+- SSLCommerz and Stripe payment initiation for confirmed active bookings, gateway-side validation, duplicate-payment prevention, and transaction history. Manual payment status changes are rejected.
 - Customer reviews restricted to completed and paid bookings.
 - MongoDB aggregation analytics for customer, manager, and admin scopes.
 - Grounded Gemini CaterPro Assistant using only published catalogue data.
@@ -58,7 +58,7 @@ All routes are prefixed with `/api/v1`.
 - `PATCH /bookings/:id/status` — manager-only event status workflow.
 
 ### Payments
-- `POST /payments/initiate` — booking owner only; allowed after `Completed`.
+- `POST /payments/initiate` — booking owner only; allowed for `Confirmed`, `Preparation`, `In Progress`, or `Completed` bookings.
 - `POST /payments/verify` — customer owner only; backend validates the transaction with SSLCommerz.
 - `POST /payments/sslcommerz/ipn` — gateway callback; returns a `verified` flag.
 - `GET /payments/transactions`, `GET /payments/transactions/:id` — role/ownership-scoped history.

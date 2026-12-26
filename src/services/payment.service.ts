@@ -72,6 +72,17 @@ function stripeWebhookTransactionId(session: Record<string, unknown>): string {
 
 type GatewayCollection = Partial<Record<PaymentMethod, PaymentGateway>>;
 
+const PAYABLE_BOOKING_STATUSES = new Set([
+  "Confirmed",
+  "Preparation",
+  "In Progress",
+  "Completed",
+]);
+
+function isPaymentEligibleStatus(status: string): boolean {
+  return PAYABLE_BOOKING_STATUSES.has(status);
+}
+
 function isSingleGateway(value: PaymentGateway | GatewayCollection): value is PaymentGateway {
   return typeof (value as PaymentGateway).initiate === "function";
 }
@@ -153,11 +164,14 @@ export class BookingPaymentService implements PaymentService {
 
     const booking = await this.bookings.findById(bookingId);
     if (!booking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
-    if (booking.status !== "Completed") {
-      throw new AppError(409, "Payment is available only after the event is Completed", "PAYMENT_NOT_AVAILABLE");
+    if (!isPaymentEligibleStatus(booking.status)) {
+      throw new AppError(409, "Payment is available only after the booking is Confirmed", "PAYMENT_NOT_AVAILABLE");
     }
     if (booking.paymentStatus === "Paid") {
       throw new AppError(409, "Booking is already paid", "ALREADY_PAID");
+    }
+    if (booking.paymentStatus === "Refunded") {
+      throw new AppError(409, "Refunded bookings cannot be paid again", "PAYMENT_NOT_AVAILABLE");
     }
 
     // Verify ownership: actor must be the booking's customer
@@ -404,8 +418,8 @@ export class BookingPaymentService implements PaymentService {
     gateway: PaymentGateway
   ): Promise<PaymentVerificationResult> {
     if (!booking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
-    if (booking.status !== "Completed") {
-      throw new AppError(409, "Payment is available only after the event is Completed", "PAYMENT_NOT_AVAILABLE");
+    if (!isPaymentEligibleStatus(booking.status)) {
+      throw new AppError(409, "Payment is available only after the booking is Confirmed", "PAYMENT_NOT_AVAILABLE");
     }
     if (transaction.amount !== booking.totalAmount) {
       throw new AppError(409, "Stored payment amount does not match the booking total", "AMOUNT_MISMATCH");
@@ -468,8 +482,8 @@ export class BookingPaymentService implements PaymentService {
     booking: Awaited<ReturnType<BookingRepository["findById"]>>
   ): Promise<PaymentVerificationResult> {
     if (!booking) throw new AppError(404, "Booking not found", "BOOKING_NOT_FOUND");
-    if (booking.status !== "Completed") {
-      throw new AppError(409, "Payment is available only after the event is Completed", "PAYMENT_NOT_AVAILABLE");
+    if (!isPaymentEligibleStatus(booking.status)) {
+      throw new AppError(409, "Payment is available only after the booking is Confirmed", "PAYMENT_NOT_AVAILABLE");
     }
     if (transaction.amount !== booking.totalAmount) {
       throw new AppError(409, "Stored payment amount does not match the booking total", "AMOUNT_MISMATCH");

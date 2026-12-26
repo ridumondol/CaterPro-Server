@@ -83,7 +83,7 @@ export class MongoAnalyticsService implements AnalyticsService {
         {
           $match: {
             managerId,
-            status: "Completed",
+            status: { $in: ["Confirmed", "Preparation", "In Progress", "Completed"] },
             paymentStatus: { $in: ["Unpaid", "Pending", "Failed"] },
           },
         },
@@ -155,7 +155,7 @@ export class MongoAnalyticsService implements AnalyticsService {
       bookings.aggregate([
         {
           $match: {
-            status: "Completed",
+            status: { $in: ["Confirmed", "Preparation", "In Progress", "Completed"] },
             paymentStatus: { $in: ["Unpaid", "Pending", "Failed"] },
           },
         },

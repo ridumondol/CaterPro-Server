@@ -531,6 +531,20 @@ describe("MongoDB integration: payment reservation concurrency", () => {
     expect(["transaction-one", "transaction-two"]).toContain(booking?.transactionId);
   });
 
+  it("atomically allows payment reservation after confirmation", async () => {
+    const bookingId = new ObjectId();
+    await paymentDb.collection("bookings").insertOne({
+      _id: bookingId,
+      status: "Confirmed",
+      paymentStatus: "Unpaid",
+    });
+    const repository = new MongoBookingRepository(paymentDb);
+
+    expect(await repository.reservePayment(bookingId.toHexString(), "transaction-confirmed")).toBe(true);
+    const booking = await paymentDb.collection("bookings").findOne({ _id: bookingId });
+    expect(booking?.paymentStatus).toBe("Pending");
+  });
+
   it("does not reserve payment for a booking that is no longer completed", async () => {
     const bookingId = new ObjectId();
     await paymentDb.collection("bookings").insertOne({

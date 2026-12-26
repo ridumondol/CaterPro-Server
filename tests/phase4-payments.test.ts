@@ -75,14 +75,20 @@ describe("Phase 4 pay-after-completion initiation", () => {
     expect(res.body.data.transaction.customerName).toBe("Customer One");
   });
 
-  it("blocks advance payments and client-supplied amounts", async () => {
+  it("allows payment after confirmation and blocks unconfirmed bookings and client-supplied amounts", async () => {
     const pendingEvent = setup("customer");
     pendingEvent.store.bookings[0].status = "Confirmed";
-    const early = await initiate(pendingEvent.app);
+    const confirmedPayment = await initiate(pendingEvent.app);
+    expect(confirmedPayment.status).toBe(200);
+    expect(confirmedPayment.body.data.transaction.amount).toBe(12000);
+
+    const unconfirmed = setup("customer");
+    unconfirmed.store.bookings[0].status = "Pending";
+    const early = await initiate(unconfirmed.app);
     expect(early.status).toBe(409);
     expect(early.body.code).toBe("PAYMENT_NOT_AVAILABLE");
 
-    const tampered = await initiate(pendingEvent.app, { amount: 1, totalAmount: 1 });
+    const tampered = await initiate(setup("customer").app, { amount: 1, totalAmount: 1 });
     expect(tampered.status).toBe(400);
 
     const unknownGateway = await initiate(setup("customer").app, {
@@ -95,6 +101,24 @@ describe("Phase 4 pay-after-completion initiation", () => {
     });
     expect(unconfiguredStripe.status).toBe(503);
     expect(unconfiguredStripe.body.code).toBe("PAYMENT_NOT_CONFIGURED");
+  });
+
+  it("blocks cancelled, refunded, and already paid bookings", async () => {
+    for (const status of ["Cancelled", "Rejected"]) {
+      const cancelled = setup("customer");
+      cancelled.store.bookings[0].status = status;
+      const response = await initiate(cancelled.app);
+      expect(response.status).toBe(409);
+      expect(response.body.code).toBe("PAYMENT_NOT_AVAILABLE");
+    }
+
+    for (const paymentStatus of ["Refunded", "Paid"]) {
+      const booking = setup("customer");
+      booking.store.bookings[0].paymentStatus = paymentStatus;
+      const response = await initiate(booking.app);
+      expect(response.status).toBe(409);
+      expect(response.body.code).toBe(paymentStatus === "Paid" ? "ALREADY_PAID" : "PAYMENT_NOT_AVAILABLE");
+    }
   });
 
   it("enforces customer ownership and authentication", async () => {
@@ -289,6 +313,7 @@ describe("Phase 4 payment verification and duplicate prevention", () => {
 
   it("marks transaction and booking Paid only after backend verification", async () => {
     const ctx = await paidFlow();
+    ctx.booking.status = "Confirmed";
 
     const verified = await request(ctx.app)
       .post("/api/v1/payments/verify")
