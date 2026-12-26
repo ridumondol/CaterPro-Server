@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
-import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
+import { createRemoteJWKSet, errors as joseErrors, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { ObjectId } from "mongodb";
 import { getCollections } from "../config/db.js";
 import { env } from "../config/env.js";
@@ -33,10 +33,38 @@ export async function defaultFindUserById(
     filters.unshift({ _id: new ObjectId(userId) });
   }
   const dbUser = await users.findOne({ $or: filters } as Record<string, unknown>);
-  if (dbUser) return dbUser;
-  if (email) {
-    return users.findOne({ email: email.toLowerCase() });
+  if (dbUser) {
+    console.info("[auth-debug] user lookup", {
+      databaseName: users.dbName,
+      collectionName: users.collectionName,
+      lookupStrategy: ObjectId.isValid(userId)
+        ? "mongodb_objectid_or_string_id"
+        : "mongodb_string_id",
+      matchedBy: "id",
+      matchFound: true,
+    });
+    return dbUser;
   }
+  if (email) {
+    const emailUser = await users.findOne({ email: email.toLowerCase() });
+    console.info("[auth-debug] user lookup", {
+      databaseName: users.dbName,
+      collectionName: users.collectionName,
+      lookupStrategy: "normalized_email_fallback",
+      matchedBy: emailUser ? "email" : "none",
+      matchFound: Boolean(emailUser),
+    });
+    return emailUser;
+  }
+  console.info("[auth-debug] user lookup", {
+    databaseName: users.dbName,
+    collectionName: users.collectionName,
+    lookupStrategy: ObjectId.isValid(userId)
+      ? "mongodb_objectid_or_string_id"
+      : "mongodb_string_id",
+    matchedBy: "none",
+    matchFound: false,
+  });
   return null;
 }
 
@@ -90,7 +118,30 @@ export function createAuthMiddleware(options: AuthMiddlewareOptions = {}) {
       if (issuer) verifyOptions.issuer = issuer;
       if (audience) verifyOptions.audience = audience;
 
-      const { payload } = await jwtVerify(token, getJwks(), verifyOptions);
+      let payload;
+      try {
+        ({ payload } = await jwtVerify(token, getJwks(), verifyOptions));
+      } catch (error: unknown) {
+        const code = error instanceof Error && "code" in error
+          ? String((error as Error & { code?: unknown }).code ?? "")
+          : "";
+        // A JWKS timeout or network failure says nothing about token validity.
+        // Keep those failures retryable instead of converting them into logout.
+        if (code === "ERR_JWKS_TIMEOUT" || !(error instanceof joseErrors.JOSEError)) {
+          console.warn("[auth-debug] JWT verification unavailable", {
+            endpoint: req.path,
+            httpStatus: 503,
+            errorCode: "AUTH_VERIFICATION_UNAVAILABLE",
+            errorType: error instanceof Error ? error.name : "unknown",
+          });
+          throw new AppError(
+            503,
+            "Authentication verification is temporarily unavailable",
+            "AUTH_VERIFICATION_UNAVAILABLE"
+          );
+        }
+        throw new AppError(401, "Invalid or expired authentication token", "INVALID_TOKEN");
+      }
 
       const userId =
         typeof payload.sub === "string" && payload.sub.length > 0
@@ -143,9 +194,13 @@ export function createAuthMiddleware(options: AuthMiddlewareOptions = {}) {
         next(error);
         return;
       }
-      next(
-        new AppError(401, "Invalid or expired authentication token", "INVALID_TOKEN")
-      );
+      console.warn("[auth-debug] Authenticated user lookup unavailable", {
+        endpoint: req.path,
+        httpStatus: 503,
+        errorCode: "AUTH_USER_LOOKUP_UNAVAILABLE",
+        errorType: error instanceof Error ? error.name : "unknown",
+      });
+      next(new AppError(503, "Authentication is temporarily unavailable", "AUTH_USER_LOOKUP_UNAVAILABLE"));
     }
   };
 }

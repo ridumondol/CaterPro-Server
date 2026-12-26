@@ -62,7 +62,7 @@ export interface CategoryRepository {
 }
 
 export interface PackageRepository {
-  list(query: PackageQueryInput & { managerId?: string; includeArchived?: boolean }): Promise<Paginated<PackageDocument>>;
+  list(query: PackageQueryInput & { managerId?: string; includeArchived?: boolean; includeHidden?: boolean }): Promise<Paginated<PackageDocument>>;
   findById(id: string): Promise<PackageDocument | null>;
   create(input: {
     manager: ManagerSnapshot;
@@ -101,6 +101,7 @@ export interface BookingRepository {
     status: BookingStatus,
     completedAt?: Date | null
   ): Promise<BookingDocument | null>;
+  reservePayment(id: string, transactionId: string): Promise<boolean>;
   setPayment(
     id: string,
     paymentStatus: BookingPaymentStatus,

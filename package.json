@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "seed:admin": "tsx src/scripts/seedAdmin.ts",
+    "seed:manager": "tsx src/scripts/seedManager.ts",
     "seed:samples": "tsx src/scripts/seedSamples.ts",
     "migrate:categories": "tsx src/scripts/migrateCategories.ts",
     "rollback:categories": "tsx src/scripts/migrateCategories.ts --rollback"
@@ -24,7 +25,6 @@
     "jose": "^6.0.10",
     "mongodb": "^7.10.1",
     "morgan": "^1.10.0",
-    "stripe": "^23.4.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -34,6 +34,7 @@
     "@types/morgan": "^1.9.9",
     "@types/node": "^22.13.10",
     "@types/supertest": "^6.0.2",
+    "mongodb-memory-server": "^12.1.0",
     "supertest": "^7.1.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.2",

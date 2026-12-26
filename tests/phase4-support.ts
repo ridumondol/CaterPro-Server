@@ -194,11 +194,14 @@ class MemoryPackages implements PackageRepository {
     limit: number;
     managerId?: string;
     includeArchived?: boolean;
+    includeHidden?: boolean;
   }): Promise<Paginated<PackageDocument>> {
     let items = [...this.store.packages];
     if (query.managerId) {
       items = items.filter((item) => item.managerId === query.managerId);
       if (!query.includeArchived) items = items.filter((item) => !item.isArchived);
+    } else if (query.includeHidden) {
+      items = items.filter((item) => !item.isArchived);
     } else {
       items = items.filter((item) => item.isActive !== false && !item.isArchived && item.isAvailable !== false);
     }
@@ -409,6 +412,22 @@ class MemoryBookings implements BookingRepository {
     return booking;
   }
 
+  async reservePayment(id: string, transactionId: string): Promise<boolean> {
+    const booking = await this.findById(id);
+    if (
+      !booking ||
+      !["Confirmed", "Preparation", "In Progress", "Completed"].includes(booking.status) ||
+      booking.paymentStatus === "Pending" ||
+      booking.paymentStatus === "Paid" ||
+      booking.paymentStatus === "Refunded"
+    ) {
+      return false;
+    }
+    booking.paymentStatus = "Pending";
+    booking.transactionId = transactionId;
+    return true;
+  }
+
   async setPayment(id: string, paymentStatus: BookingDocument["paymentStatus"], transactionId: string | null = null): Promise<BookingDocument | null> {
     const booking = await this.findById(id);
     if (!booking) return null;
@@ -433,6 +452,15 @@ class MemoryTransactions implements TransactionRepository {
 
   async findPendingForBooking(bookingId: string): Promise<TransactionDocument | null> {
     return this.store.transactions.find((item) => item.bookingId === bookingId && item.status === "Pending") ?? null;
+  }
+
+  async findByBookingId(
+    bookingId: string,
+    status?: TransactionDocument["status"]
+  ): Promise<TransactionDocument | null> {
+    return this.store.transactions.find(
+      (item) => item.bookingId === bookingId && (!status || item.status === status)
+    ) ?? null;
   }
 
   async create(input: Omit<TransactionDocument, "_id">): Promise<TransactionDocument> {
@@ -560,6 +588,26 @@ export class FakeGateway implements PaymentGateway {
   queryError: Error | null = null;
   lastInitiation: PaymentGatewayInitiation | null = null;
   paymentMethod: "Stripe" | "SSLCommerz" = "SSLCommerz";
+  webhookEvent: Record<string, unknown> | null = null;
+  verifyWebhook = vi.fn(
+    (_payload: Buffer | string, signature: string): Record<string, unknown> => {
+      if (signature !== "test-signature") {
+        throw new AppError(
+          400,
+          "Invalid payment webhook signature",
+          "INVALID_WEBHOOK_SIGNATURE"
+        );
+      }
+      if (!this.webhookEvent) {
+        throw new AppError(
+          400,
+          "Invalid payment webhook payload",
+          "INVALID_WEBHOOK_PAYLOAD"
+        );
+      }
+      return this.webhookEvent;
+    }
+  );
   initiate = vi.fn(async (input: PaymentGatewayInitiation): Promise<PaymentGatewayInitiationResult> => {
     this.lastInitiation = input;
     if (this.failInitiation) {
@@ -629,15 +677,21 @@ export function authGuardFor(role?: UserRole, id = "user-1"): RequestHandler {
 export function createTestApp(options: {
   role?: UserRole;
   userId?: string;
+  verifyAuth?: RequestHandler;
   seed?: Partial<MemoryStore>;
   gateway?: FakeGateway;
+  gateways?: Partial<Record<"Stripe" | "SSLCommerz", FakeGateway>>;
   generator?: FakeAiGenerator;
   api?: Partial<ApiDependencies>;
 } = {}) {
   const { store, repos } = createMemoryRepositories(options.seed);
   const gateway = options.gateway ?? new FakeGateway();
   const generator = options.generator ?? new FakeAiGenerator();
-  const payments = new BookingPaymentService(repos.bookings, repos.transactions, gateway);
+  const payments = new BookingPaymentService(
+    repos.bookings,
+    repos.transactions,
+    options.gateways ?? gateway
+  );
   const assistant = new GroundedAiAssistant(generator);
   const analytics = {
     customer: vi.fn(async (id: string) => ({ scope: "customer", id })),
@@ -645,7 +699,7 @@ export function createTestApp(options: {
     admin: vi.fn(async () => ({ scope: "admin" })),
   };
   const api: ApiDependencies = { ...repos, payments, assistant, analytics, ...(options.api ?? {}) };
-  const guard = authGuardFor(options.role, options.userId);
+  const guard = options.verifyAuth ?? authGuardFor(options.role, options.userId);
 
   return {
     app: createApp({ auth: { verifyAuth: guard }, api }),

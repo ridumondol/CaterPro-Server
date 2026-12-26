@@ -47,6 +47,7 @@ export async function connectDatabase(): Promise<Db> {
 
   const { uri, dbName } = requireMongoEnv();
   const client = new MongoClient(uri, {
+    retryWrites: false,
     serverApi: {
       version: ServerApiVersion.v1,
       strict: false,
@@ -57,6 +58,11 @@ export async function connectDatabase(): Promise<Db> {
   await client.connect();
   const db = client.db(dbName);
   await db.command({ ping: 1 });
+
+  console.info("[mongo-debug] Express client connected", {
+    databaseName: db.databaseName,
+    retryWrites: client.options.retryWrites,
+  });
 
   mongoClient = client;
   database = db;

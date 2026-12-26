@@ -118,7 +118,8 @@ export function serializeBooking(booking: BookingDocument) {
     status: booking.status,
     paymentStatus: booking.paymentStatus,
     awaitingPayment:
-      booking.status === "Completed" && booking.paymentStatus !== "Paid" && booking.paymentStatus !== "Refunded",
+      ["Confirmed", "Preparation", "In Progress", "Completed"].includes(booking.status) &&
+      booking.paymentStatus !== "Paid" && booking.paymentStatus !== "Refunded",
     transactionId: booking.transactionId ?? null,
     cancellationReason: booking.cancellationReason ?? null,
     rejectionReason: booking.rejectionReason ?? null,
@@ -136,6 +137,7 @@ export function serializeTransaction(transaction: TransactionDocument) {
     bookingId: transaction.bookingId,
     bookingCode: transaction.bookingCode,
     customerId: transaction.customerId,
+    customerName: transaction.customerName ?? "",
     managerId: transaction.managerId,
     amount: transaction.amount,
     currency: transaction.currency,

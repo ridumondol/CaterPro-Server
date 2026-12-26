@@ -1,5 +1,7 @@
 import request from "supertest";
 import { describe, expect, it } from "vitest";
+import type { RequestHandler } from "express";
+import { AppError } from "../src/utils/AppError.js";
 import {
   createTestApp,
   makeBooking,
@@ -100,6 +102,141 @@ describe("Phase 4 categories", () => {
     const customer = createTestApp({ role: "customer", userId: "customer-1" });
     const forbidden = await request(customer.app).post("/api/v1/categories").send({ name: "Outdoor Catering" });
     expect(forbidden.status).toBe(403);
+  });
+
+  it("serves only active categories on public paginated and active-list endpoints", async () => {
+    const inactive = makeCategory({ _id: "cat-old", name: "Old Catering", slug: "old-catering", isActive: false });
+    const { app } = createTestApp({
+      seed: { categories: [category, corporate, inactive] },
+    });
+
+    const firstPage = await request(app).get("/api/v1/categories").query({ page: "1", limit: "1" });
+    expect(firstPage.status).toBe(200);
+    expect(firstPage.body).toMatchObject({
+      success: true,
+      data: {
+        total: 2,
+        page: 1,
+        limit: 1,
+      },
+    });
+    expect(firstPage.body.data.items).toHaveLength(1);
+    expect(firstPage.body.data.items[0].name).toBe("Corporate Catering");
+
+    const allActive = await request(app).get("/api/v1/categories").query({ page: "1", limit: "20" });
+    expect(allActive.status).toBe(200);
+    expect(allActive.body.data.total).toBe(2);
+    expect(allActive.body.data.items.map((item: { name: string }) => item.name)).toEqual([
+      "Corporate Catering",
+      "Wedding Catering",
+    ]);
+    expect(allActive.body.data.items.every((item: { isActive: boolean }) => item.isActive === true)).toBe(true);
+
+    const activeList = await request(app).get("/api/v1/categories/active");
+    expect(activeList.status).toBe(200);
+    expect(Array.isArray(activeList.body.data)).toBe(true);
+    expect(activeList.body.data.map((item: { name: string }) => item.name)).toEqual([
+      "Corporate Catering",
+      "Wedding Catering",
+    ]);
+    expect(activeList.body.data.some((item: { id: string }) => item.id === "cat-old")).toBe(false);
+
+    const invalidPage = await request(app).get("/api/v1/categories").query({ page: "0" });
+    expect(invalidPage.status).toBe(400);
+  });
+
+  it("limits the paginated admin category list to admins and includes inactive categories", async () => {
+    const inactive = makeCategory({ _id: "cat-old", name: "Old Catering", slug: "old-catering", isActive: false });
+    const seed = { categories: [category, inactive] };
+
+    const adminApp = createTestApp({
+      role: "admin",
+      userId: "admin-1",
+      seed: { ...seed, users: [makeUser("admin", { _id: "admin-1" })] },
+    });
+    const adminRes = await request(adminApp.app).get("/api/v1/categories/admin").query({ limit: "10" });
+    expect(adminRes.status).toBe(200);
+    expect(adminRes.body.data).toMatchObject({ total: 2, page: 1, limit: 10 });
+    expect(adminRes.body.data.items.map((item: { id: string }) => item.id).sort()).toEqual([
+      "cat-old",
+      "cat-wedding",
+    ]);
+
+    const customerApp = createTestApp({ role: "customer", userId: "customer-1", seed });
+    const forbidden = await request(customerApp.app).get("/api/v1/categories/admin");
+    expect(forbidden.status).toBe(403);
+
+    const unauthApp = createTestApp({ seed });
+    const unauthorized = await request(unauthApp.app).get("/api/v1/categories/admin");
+    expect(unauthorized.status).toBe(401);
+  });
+
+  it("hides inactive category details from anonymous/non-admin callers but shows them to admins", async () => {
+    const inactive = makeCategory({ _id: "cat-old", name: "Old Catering", slug: "old-catering", isActive: false });
+    const seed = { categories: [category, inactive] };
+
+    const anonApp = createTestApp({ seed });
+    const activeDetail = await request(anonApp.app).get("/api/v1/categories/cat-wedding");
+    expect(activeDetail.status).toBe(200);
+    expect(activeDetail.body.data.id).toBe("cat-wedding");
+    const hiddenAnon = await request(anonApp.app).get("/api/v1/categories/cat-old");
+    expect(hiddenAnon.status).toBe(404);
+    expect(hiddenAnon.body.code).toBe("CATEGORY_NOT_FOUND");
+
+    const customerApp = createTestApp({ role: "customer", userId: "customer-1", seed });
+    const customerHidden = await request(customerApp.app)
+      .get("/api/v1/categories/cat-old")
+      .set("Authorization", "Bearer customer-token");
+    expect(customerHidden.status).toBe(404);
+
+    const adminApp = createTestApp({
+      role: "admin",
+      userId: "admin-1",
+      seed: { ...seed, users: [makeUser("admin", { _id: "admin-1" })] },
+    });
+    const adminVisible = await request(adminApp.app)
+      .get("/api/v1/categories/cat-old")
+      .set("Authorization", "Bearer admin-token");
+    expect(adminVisible.status).toBe(200);
+    expect(adminVisible.body.data).toMatchObject({ id: "cat-old", isActive: false });
+  });
+
+  it("treats invalid-token auth failures as anonymous and propagates auth infrastructure failures", async () => {
+    const inactive = makeCategory({ _id: "cat-old", name: "Old Catering", slug: "old-catering", isActive: false });
+    const seed = { categories: [category, inactive] };
+
+    const invalidTokenGuard: RequestHandler = (_req, _res, next) => {
+      next(new AppError(401, "Invalid or expired token", "INVALID_TOKEN"));
+    };
+    const invalidTokenApp = createTestApp({ seed, verifyAuth: invalidTokenGuard });
+    const publicActive = await request(invalidTokenApp.app)
+      .get("/api/v1/categories/cat-wedding")
+      .set("Authorization", "Bearer expired-token");
+    expect(publicActive.status).toBe(200);
+    expect(publicActive.body.data.id).toBe("cat-wedding");
+    const stillHidden = await request(invalidTokenApp.app)
+      .get("/api/v1/categories/cat-old")
+      .set("Authorization", "Bearer expired-token");
+    expect(stillHidden.status).toBe(404);
+
+    const deactivatedGuard: RequestHandler = (_req, _res, next) => {
+      next(new AppError(403, "Account is deactivated", "ACCOUNT_DISABLED"));
+    };
+    const deactivatedApp = createTestApp({ seed, verifyAuth: deactivatedGuard });
+    const deactivatedRes = await request(deactivatedApp.app)
+      .get("/api/v1/categories/cat-wedding")
+      .set("Authorization", "Bearer deactivated-token");
+    expect(deactivatedRes.status).toBe(200);
+
+    const unavailableGuard: RequestHandler = (_req, _res, next) => {
+      next(new AppError(503, "Authentication service unavailable", "AUTH_UNAVAILABLE"));
+    };
+    const unavailableApp = createTestApp({ seed, verifyAuth: unavailableGuard });
+    const unavailableRes = await request(unavailableApp.app)
+      .get("/api/v1/categories/cat-wedding")
+      .set("Authorization", "Bearer any-token");
+    expect(unavailableRes.status).toBe(503);
+    expect(unavailableRes.body.code).toBe("AUTH_UNAVAILABLE");
   });
 });
 

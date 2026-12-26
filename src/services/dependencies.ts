@@ -15,7 +15,7 @@ import type {
 import { defaultRepositories } from "../repositories/mongo.js";
 import { MongoAnalyticsService } from "./analytics.service.js";
 import { aiAssistantService } from "./ai.service.js";
-import { sslCommerzGateway } from "./payment-gateway.js";
+import { sslCommerzGateway, stripeGateway } from "./payment-gateway.js";
 import { BookingPaymentService } from "./payment.service.js";
 
 export interface ApiDependencies {
@@ -35,7 +35,7 @@ export function createDefaultApiDependencies(): ApiDependencies {
   const payments = new BookingPaymentService(
     defaultRepositories.bookings,
     defaultRepositories.transactions,
-    sslCommerzGateway
+    { SSLCommerz: sslCommerzGateway, Stripe: stripeGateway }
   );
   return {
     ...defaultRepositories,

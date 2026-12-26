@@ -42,15 +42,16 @@ const updateProfileSchema = z
   })
   .strict();
 
-const changePasswordSchema = z
+export const changePasswordSchema = z
   .object({
-    currentPassword: z.string().trim().min(1, "Current password is required"),
+    // Passwords are never trimmed: whitespace can be part of a credential.
+    currentPassword: z.string().min(1, "Current password is required"),
     newPassword: z
       .string()
-      .trim()
-      .min(6, "New password must be at least 6 characters")
-      .regex(/[a-z]/, "New password must contain at least one lowercase letter")
-      .regex(/[A-Z]/, "New password must contain at least one uppercase letter"),
+      .min(8, "New password must be at least 8 characters")
+      .max(128, "New password must be 128 characters or fewer")
+      .regex(/[a-zA-Z]/, "New password must contain a letter")
+      .regex(/[0-9]/, "New password must contain a number"),
   })
   .strict();
 
@@ -197,7 +198,86 @@ export function createAuthRouter(deps: AuthRouterDeps = {}) {
     }
   );
 
+  router.patch("/password-change", authGuard, createPasswordChangeHandler());
+
   return { router, authGuard, updateUserProfile };
+}
+
+function createPasswordChangeHandler() {
+  return asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+    if (!req.user) {
+      throw new AppError(401, "Authentication required", "UNAUTHORIZED");
+    }
+
+    const rawBody = req.body as Record<string, unknown> | undefined;
+    if (rawBody && typeof rawBody === "object") {
+      for (const key of Object.keys(rawBody)) {
+        if (PRIVILEGED_USER_FIELDS.has(key)) {
+          throw new AppError(
+            403,
+            `Users are not allowed to modify restricted field '${key}'`,
+            "FORBIDDEN_FIELD_UPDATE"
+          );
+        }
+      }
+    }
+
+    const parsed = changePasswordSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        parsed.error.issues[0]?.message || "Invalid password change payload",
+        "VALIDATION_ERROR",
+        parsed.error.issues
+      );
+    }
+
+    const { currentPassword, newPassword } = parsed.data;
+    const { accounts } = getCollections();
+
+    const userFilters: Array<Record<string, unknown>> = [{ userId: req.user.id }];
+    if (ObjectId.isValid(req.user.id)) {
+      userFilters.unshift({ userId: new ObjectId(req.user.id) });
+    }
+    const accountFilter = {
+      $and: [{ $or: userFilters }, { providerId: "credential" }],
+    };
+
+    const account = await accounts.findOne(accountFilter);
+    if (!account) {
+      throw new AppError(404, "User account not found", "USER_NOT_FOUND");
+    }
+
+    const storedHash = account.password as string | undefined;
+    if (!storedHash) {
+      throw new AppError(400, "User has no password set", "NO_PASSWORD");
+    }
+
+    const isValid = await verifyPassword(storedHash, currentPassword);
+    if (!isValid) {
+      throw new AppError(400, "Current password is incorrect", "INVALID_CURRENT_PASSWORD");
+    }
+
+    const newHash = await hashPassword(newPassword);
+
+    await accounts.updateOne(accountFilter, {
+      $set: { password: newHash, updatedAt: new Date() },
+    });
+
+    // Limitation (F-09): changing the password does not revoke existing
+    // sessions or previously issued JWTs. BetterAuth owns the `session`
+    // collection and issues stateless 15-minute JWTs containing only
+    // { id, email, role } (no session ID or password-change version), and
+    // verifyAuth does not inspect `session` or a passwordChangedAt timestamp.
+    // Full revocation requires a coordinated BetterAuth/Express session-version
+    // design and a sign-out flow in the client password-change UI.
+
+    res.status(200).json({
+      success: true,
+      message: "Password changed successfully.",
+      data: { updatedAt: new Date() },
+    });
+  });
 }
 
 export function createUserRouter(deps: AuthRouterDeps = {}) {
@@ -257,80 +337,7 @@ export function createUserRouter(deps: AuthRouterDeps = {}) {
     })
   );
 
-  router.patch(
-    "/password-change",
-    authGuard,
-    asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
-      if (!req.user) {
-        throw new AppError(401, "Authentication required", "UNAUTHORIZED");
-      }
-
-      const rawBody = req.body as Record<string, unknown> | undefined;
-      if (rawBody && typeof rawBody === "object") {
-        for (const key of Object.keys(rawBody)) {
-          if (PRIVILEGED_USER_FIELDS.has(key)) {
-            throw new AppError(
-              403,
-              `Users are not allowed to modify restricted field '${key}'`,
-              "FORBIDDEN_FIELD_UPDATE"
-            );
-          }
-        }
-      }
-
-      const parsed = changePasswordSchema.safeParse(rawBody ?? {});
-      if (!parsed.success) {
-        throw new AppError(
-          400,
-          parsed.error.issues[0]?.message || "Invalid password change payload",
-          "VALIDATION_ERROR",
-          parsed.error.issues
-        );
-      }
-
-      const { currentPassword, newPassword } = parsed.data;
-
-      const { users, accounts } = getCollections();
-
-      const account = await accounts.findOne({
-        userId: req.user.id,
-        providerId: "credential",
-      });
-
-      if (!account) {
-        throw new AppError(404, "User account not found", "USER_NOT_FOUND");
-      }
-
-      // Verify current password
-      const storedHash = account.password as string | undefined;
-      if (!storedHash) {
-        throw new AppError(400, "User has no password set", "NO_PASSWORD");
-      }
-
-      const isValid = await verifyPassword(storedHash, currentPassword);
-      if (!isValid) {
-        throw new AppError(400, "Current password is incorrect", "INVALID_CURRENT_PASSWORD");
-      }
-
-      // Hash new password
-      const newHash = await hashPassword(newPassword);
-
-      // Update the account's password hash
-      await accounts.updateOne(
-        { userId: req.user.id, providerId: "credential" },
-        { $set: { password: newHash, updatedAt: new Date() } }
-      );
-
-      // Revoke other active sessions after password change
-      // @todo: Implement session revocation if needed
-
-      res.status(200).json({
-        success: true,
-        message: "Password changed successfully.",
-        data: { updatedAt: new Date() },
-      });
-    })
-  );
+  router.patch("/password-change", authGuard, createPasswordChangeHandler());
 
   return router;
 }

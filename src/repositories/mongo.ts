@@ -188,7 +188,7 @@ export class MongoUserRepository implements UserRepository {
     await users.insertOne(user);
     try {
       await accounts.insertOne({
-        accountId: email,
+        accountId: userId.toHexString(),
         providerId: "credential",
         userId,
         password: input.passwordHash,
@@ -313,13 +313,15 @@ export class MongoCategoryRepository implements CategoryRepository {
 }
 
 export class MongoPackageRepository implements PackageRepository {
-  async list(query: { search?: string; category?: string; minPrice?: number; maxPrice?: number; sort?: "price_asc" | "price_desc"; featured?: boolean; page: number; limit: number; managerId?: string; includeArchived?: boolean }): Promise<Paginated<PackageDocument>> {
+  async list(query: { search?: string; category?: string; minPrice?: number; maxPrice?: number; sort?: "price_asc" | "price_desc"; featured?: boolean; page: number; limit: number; managerId?: string; includeArchived?: boolean; includeHidden?: boolean }): Promise<Paginated<PackageDocument>> {
     const { packages } = getCollections();
     const filters: AnyRecord[] = [];
 
     if (query.managerId) {
       filters.push({ managerId: query.managerId });
       if (!query.includeArchived) filters.push({ isArchived: { $ne: true } });
+    } else if (query.includeHidden) {
+      filters.push({ isArchived: { $ne: true } });
     } else {
       filters.push({ isActive: { $ne: false }, isArchived: { $ne: true }, isAvailable: { $ne: false } });
     }
@@ -368,6 +370,63 @@ export class MongoPackageRepository implements PackageRepository {
     menuItems: MenuItemDocument[];
   }, session?: ClientSession, db?: Db): Promise<PackageDocument> {
     const { packages } = getCollections(db);
+    const buildDocument = (): PackageDocument => {
+      const now = new Date();
+      return {
+        _id: new ObjectId(),
+        managerId: input.manager.id,
+        manager: input.manager,
+        categoryId: String(input.category._id),
+        categoryName: input.category.name,
+        categorySlug: input.category.slug,
+        name: input.fields.name,
+        description: input.fields.description,
+        image: input.fields.image ?? null,
+        images: input.fields.additionalImages ?? [],
+        pricePerPerson: input.fields.pricePerPerson,
+        minimumGuests: input.fields.minimumGuests,
+        menuItems: normalizeMenu(input.menuItems),
+        additionalInformation: input.fields.additionalInformation ?? "",
+        isAvailable: input.fields.isAvailable,
+        isActive: true,
+        isArchived: false,
+        isFeatured: input.fields.isFeatured,
+        createdAt: now,
+        updatedAt: now,
+      };
+    };
+
+    const driverSupportsTransactions = (
+      session as unknown as { supportsTransactions?: () => boolean } | undefined
+    )?.supportsTransactions;
+    let transactionsSupported =
+      typeof driverSupportsTransactions === "function"
+        ? driverSupportsTransactions.call(session)
+        : null;
+
+    if (transactionsSupported === null) {
+      const dbToCheck = db ?? getDb();
+      if (typeof dbToCheck.admin === "function") {
+        const hello = (await dbToCheck.admin().command({ hello: 1 })) as Record<string, unknown>;
+        transactionsSupported =
+          Boolean(hello.setName) ||
+          hello.msg === "isdbgrid" ||
+          hello.serviceId !== undefined;
+      } else {
+        // Unit-test doubles without topology metadata keep the transactional path.
+        transactionsSupported = true;
+      }
+    }
+
+    // Standalone MongoDB deployments do not support multi-document transactions.
+    // The package insert is a single atomic document write, so use it directly
+    // there instead of opening a session/transaction that the server rejects.
+    if (!transactionsSupported) {
+      const doc = buildDocument();
+      await packages.insertOne(doc as unknown as AnyRecord);
+      return doc;
+    }
+
     const sessionToUse = session ?? (await startSession());
     try {
       return await sessionToUse.withTransaction(async () => {
@@ -383,29 +442,7 @@ export class MongoPackageRepository implements PackageRepository {
           throw new AppError(409, "Category is locked by a concurrent rollback; cannot create package", "CATEGORY_LOCKED_FOR_ROLLBACK");
         }
         try {
-          const now = new Date();
-          const doc: PackageDocument = {
-            _id: new ObjectId(),
-            managerId: input.manager.id,
-            manager: input.manager,
-            categoryId: String(input.category._id),
-            categoryName: input.category.name,
-            categorySlug: input.category.slug,
-            name: input.fields.name,
-            description: input.fields.description,
-            image: input.fields.image ?? null,
-            images: input.fields.additionalImages ?? [],
-            pricePerPerson: input.fields.pricePerPerson,
-            minimumGuests: input.fields.minimumGuests,
-            menuItems: normalizeMenu(input.menuItems),
-            additionalInformation: input.fields.additionalInformation ?? "",
-            isAvailable: input.fields.isAvailable,
-            isActive: true,
-            isArchived: false,
-            isFeatured: input.fields.isFeatured,
-            createdAt: now,
-            updatedAt: now,
-          };
+          const doc = buildDocument();
           await packages.insertOne(doc as unknown as AnyRecord, { session: sessionToUse });
           return doc;
         } finally {
@@ -491,6 +528,8 @@ function dateRangeFilter(value: string): AnyRecord | null {
 }
 
 export class MongoBookingRepository implements BookingRepository {
+  constructor(private readonly database?: Db) {}
+
   async create(input: {
     customer: { id: string; name: string; email: string };
     package: PackageDocument;
@@ -592,8 +631,33 @@ export class MongoBookingRepository implements BookingRepository {
     );
   }
 
+  async reservePayment(id: string, transactionId: string): Promise<boolean> {
+    const { bookings } = this.database
+      ? getCollections(this.database)
+      : getCollections();
+    const result = await bookings.updateOne(
+      {
+        $and: [
+          idFilter(id),
+          { status: { $in: ["Confirmed", "Preparation", "In Progress", "Completed"] } },
+          { paymentStatus: { $nin: ["Pending", "Paid", "Refunded"] } },
+        ],
+      } as Filter<AnyRecord>,
+      {
+        $set: {
+          paymentStatus: "Pending",
+          transactionId,
+          updatedAt: new Date(),
+        },
+      }
+    );
+    return result.modifiedCount === 1;
+  }
+
   async setPayment(id: string, paymentStatus: BookingPaymentStatus, transactionId: string | null = null): Promise<BookingDocument | null> {
-    const { bookings } = getCollections();
+    const { bookings } = this.database
+      ? getCollections(this.database)
+      : getCollections();
     return asDoc<BookingDocument>(
       await bookings.findOneAndUpdate(
         idFilter(id),

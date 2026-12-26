@@ -143,4 +143,70 @@ describe("Phase 4 Mongo analytics aggregation pipelines", () => {
     expect(bookingPipelines[5][0]).toHaveProperty("$group._id", "$managerId");
     expect(users.aggregate).toHaveBeenCalledTimes(1);
   });
+
+  it("returns explicit zero-value fallbacks when customer, manager, and admin collections are empty", async () => {
+    const empty = () => fakeCollection([]);
+    setCollections({
+      users: empty(),
+      packages: empty(),
+      bookings: empty(),
+      transactions: empty(),
+      reviews: empty(),
+      categories: empty(),
+    });
+
+    const service = new MongoAnalyticsService();
+
+    const customer = await service.customer("customer-empty");
+    expect(customer).toEqual({
+      scope: "customer",
+      customerId: "customer-empty",
+      totalBookings: 0,
+      pendingRequests: 0,
+      confirmedBookings: 0,
+      completedEvents: 0,
+      totalPaid: 0,
+    });
+
+    const manager = await service.manager("manager-empty");
+    expect(manager).toEqual({
+      scope: "manager",
+      managerId: "manager-empty",
+      totalBookingRequests: 0,
+      confirmedBookings: 0,
+      completedEvents: 0,
+      totalPackages: 0,
+      totalRevenueReceived: 0,
+      successfulTransactions: 0,
+      awaitingPayment: 0,
+      bookingStatusDistribution: [],
+      monthlyRevenue: [],
+      popularPackages: [],
+    });
+
+    const admin = await service.admin();
+    expect(admin).toEqual({
+      scope: "admin",
+      totalRegisteredCustomers: 0,
+      totalCateringManagers: 0,
+      totalAdmins: 0,
+      totalPackages: 0,
+      totalBookings: 0,
+      totalCompletedEvents: 0,
+      totalRevenueReceived: 0,
+      successfulTransactions: 0,
+      awaitingPayment: 0,
+      bookingStatusDistribution: [],
+      monthlyRevenue: [],
+      popularPackages: [],
+      bookingsPerManager: [],
+    });
+
+    for (const value of [...Object.values(customer), ...Object.values(manager), ...Object.values(admin)]) {
+      if (typeof value === "number") {
+        expect(Number.isNaN(value)).toBe(false);
+        expect(value).toBe(0);
+      }
+    }
+  });
 });

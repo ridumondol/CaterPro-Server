@@ -1,4 +1,4 @@
-import { Router, type RequestHandler, type Response } from "express";
+import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import { requireRole } from "../middleware/rbac.middleware.js";
 import { validateRequest } from "../middleware/validate.middleware.js";
 import type { ApiDependencies } from "../services/dependencies.js";
@@ -17,6 +17,31 @@ function slugify(value: string): string {
   return value.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80);
 }
 
+/**
+ * Allows public reads while still recognizing an authenticated admin when a
+ * bearer token is present. Invalid/expired/deactivated-token auth errors are
+ * treated as anonymous public access; infrastructure failures (503) propagate.
+ */
+export function optionalAuth(authGuard: RequestHandler): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.headers.authorization) {
+      next();
+      return;
+    }
+    authGuard(req, res, (error?: unknown) => {
+      if (!error) {
+        next();
+        return;
+      }
+      if (error instanceof AppError && error.statusCode >= 400 && error.statusCode < 500) {
+        next();
+        return;
+      }
+      next(error);
+    });
+  };
+}
+
 export function createCategoryRouter(
   authGuard: RequestHandler,
   deps: ApiDependencies
@@ -32,7 +57,9 @@ export function createCategoryRouter(
   );
 
   router.get(
-    "/",
+    "/admin",
+    authGuard,
+    requireRole("admin"),
     validateRequest(pageQuerySchema, "query"),
     asyncHandler(async (_req, res: Response) => {
       const query = validated<{ page: number; limit: number }>(res, "query");
@@ -45,7 +72,23 @@ export function createCategoryRouter(
   );
 
   router.get(
+    "/",
+    validateRequest(pageQuerySchema, "query"),
+    asyncHandler(async (_req, res: Response) => {
+      const query = validated<{ page: number; limit: number }>(res, "query");
+      const active = await deps.categories.listActive();
+      const start = (query.page - 1) * query.limit;
+      const items = active.slice(start, start + query.limit);
+      res.status(200).json({
+        success: true,
+        data: { items: items.map(serializeCategory), total: active.length, page: query.page, limit: query.limit },
+      });
+    })
+  );
+
+  router.get(
     "/:id",
+    optionalAuth(authGuard),
     asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
       const category = await deps.categories.findById(stringParam(req, "id"));
       const actorRole = (req as AuthenticatedRequest).user?.role;

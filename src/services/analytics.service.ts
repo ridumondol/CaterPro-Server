@@ -4,8 +4,13 @@ import type { AnalyticsResult, AnalyticsService } from "../domain/services.js";
 
 type Row = Record<string, unknown>;
 
-function first(rows: Row[]): Row {
-  return rows[0] ?? {};
+/** Returns the single aggregation row or null for an empty result set. */
+function first(rows: Row[]): Row | null {
+  return rows[0] ?? null;
+}
+
+function defaults(rows: Row[], zeroDefaults: Row): Row {
+  return first(rows) ?? zeroDefaults;
 }
 
 function number(value: unknown): number {
@@ -42,7 +47,7 @@ export class MongoAnalyticsService implements AnalyticsService {
       },
     ]).toArray()) as unknown as Row[];
 
-    return { scope: "customer", customerId, ...(first(rows) || emptyBookingSummary()) };
+    return { scope: "customer", customerId, ...defaults(rows, emptyBookingSummary()) };
   }
 
   async manager(managerId: string): Promise<AnalyticsResult> {
@@ -78,7 +83,7 @@ export class MongoAnalyticsService implements AnalyticsService {
         {
           $match: {
             managerId,
-            status: "Completed",
+            status: { $in: ["Confirmed", "Preparation", "In Progress", "Completed"] },
             paymentStatus: { $in: ["Unpaid", "Pending", "Failed"] },
           },
         },
@@ -116,10 +121,10 @@ export class MongoAnalyticsService implements AnalyticsService {
     return {
       scope: "manager",
       managerId,
-      ...(first(bookingRows as Row[]) || { totalBookingRequests: 0, confirmedBookings: 0, completedEvents: 0 }),
-      totalPackages: number(first(packageRows as Row[]).totalPackages),
-      ...(first(revenueRows as Row[]) || { totalRevenueReceived: 0, successfulTransactions: 0 }),
-      awaitingPayment: number(first(awaitingRows as Row[]).awaitingPayment),
+      ...defaults(bookingRows as Row[], { totalBookingRequests: 0, confirmedBookings: 0, completedEvents: 0 }),
+      totalPackages: number(first(packageRows as Row[])?.totalPackages),
+      ...defaults(revenueRows as Row[], { totalRevenueReceived: 0, successfulTransactions: 0 }),
+      awaitingPayment: number(first(awaitingRows as Row[])?.awaitingPayment),
       bookingStatusDistribution: statusRows.map((row) => ({ status: row._id ?? "Unknown", count: number(row.count) })),
       monthlyRevenue: monthlyRows.map((row) => ({ month: row._id ?? "Unknown", amount: number(row.amount), transactions: number(row.transactions) })),
       popularPackages: popularRows.map((row) => {
@@ -150,7 +155,7 @@ export class MongoAnalyticsService implements AnalyticsService {
       bookings.aggregate([
         {
           $match: {
-            status: "Completed",
+            status: { $in: ["Confirmed", "Preparation", "In Progress", "Completed"] },
             paymentStatus: { $in: ["Unpaid", "Pending", "Failed"] },
           },
         },
@@ -197,11 +202,11 @@ export class MongoAnalyticsService implements AnalyticsService {
       totalRegisteredCustomers: number(roleCounts.customer),
       totalCateringManagers: number(roleCounts.manager),
       totalAdmins: number(roleCounts.admin),
-      totalPackages: number(first(packageRows as Row[]).totalPackages),
-      totalBookings: number(first(bookingRows as Row[]).totalBookings),
-      totalCompletedEvents: number(first(completedRows as Row[]).completedEvents),
-      ...(first(revenueRows as Row[]) || { totalRevenueReceived: 0, successfulTransactions: 0 }),
-      awaitingPayment: number(first(awaitingRows as Row[]).awaitingPayment),
+      totalPackages: number(first(packageRows as Row[])?.totalPackages),
+      totalBookings: number(first(bookingRows as Row[])?.totalBookings),
+      totalCompletedEvents: number(first(completedRows as Row[])?.completedEvents),
+      ...defaults(revenueRows as Row[], { totalRevenueReceived: 0, successfulTransactions: 0 }),
+      awaitingPayment: number(first(awaitingRows as Row[])?.awaitingPayment),
       bookingStatusDistribution: statusRows.map((row) => ({ status: row._id ?? "Unknown", count: number(row.count) })),
       monthlyRevenue: monthlyRows.map((row) => ({ month: row._id ?? "Unknown", amount: number(row.amount), transactions: number(row.transactions) })),
       popularPackages: popularRows.map((row) => {

@@ -167,6 +167,45 @@ describe("Express JWT verification with jose", () => {
     expect(deleted.body.code).toBe("USER_NOT_FOUND");
   });
 
+  it("keeps temporary user lookup failures retryable instead of calling them invalid tokens", async () => {
+    const app = makeApp(async () => {
+      throw new Error("temporary database failure");
+    });
+    const token = await signTestJwt();
+
+    const res = await request(app)
+      .get("/api/v1/auth/me")
+      .set("Authorization", `Bearer ${token}`);
+
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe("AUTH_USER_LOOKUP_UNAVAILABLE");
+  });
+
+  it("keeps JWKS timeouts retryable instead of calling tokens invalid", async () => {
+    const app = createApp({
+      auth: {
+        verifyAuth: createAuthMiddleware({
+          jwks: async () => {
+            const error = new Error("temporary JWKS timeout") as Error & { code: string };
+            error.code = "ERR_JWKS_TIMEOUT";
+            throw error;
+          },
+          issuer,
+          audience,
+          findUserById: async () => makeUser("manager"),
+        }),
+      },
+    });
+    const token = await signTestJwt();
+
+    const res = await request(app)
+      .get("/api/v1/auth/me")
+      .set("Authorization", `Bearer ${token}`);
+
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe("AUTH_VERIFICATION_UNAVAILABLE");
+  });
+
   it("enforces roles using the verified token's user", async () => {
     const customerApp = makeApp(async () => makeUser("customer"));
     const adminApp = makeApp(async () => makeUser("admin"));

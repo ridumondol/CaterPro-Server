@@ -4,7 +4,7 @@
 CaterPro is a catering service management platform connecting customers with catering businesses. This repository is the Express.js + TypeScript REST API implementing catalogue management, server-side booking pricing, pay-after-completion payments, reviews, role-scoped analytics, contact messages, and the CaterPro Assistant.
 
 ## Live URL
-TBD after deployment
+https://caterpro-server.onrender.com
 
 ## Key Features
 - BetterAuth JWT/JWKS verification with `jose`; roles are `customer`, `manager`, and `admin`.
@@ -13,7 +13,7 @@ TBD after deployment
 - Public catalogue search, category/price filters, sorting, featured filter, and pagination.
 - Booking requests with totals calculated on the server and stored price/menu/manager snapshots.
 - Manager accept/reject and `Confirmed → Preparation → In Progress → Completed` workflow.
-- SSLCommerz pay-after-completion initiation, gateway-side validation, duplicate-payment prevention, and transaction history. Manual payment status changes are rejected.
+- SSLCommerz and Stripe payment initiation for confirmed active bookings, gateway-side validation, duplicate-payment prevention, and transaction history. Manual payment status changes are rejected.
 - Customer reviews restricted to completed and paid bookings.
 - MongoDB aggregation analytics for customer, manager, and admin scopes.
 - Grounded Gemini CaterPro Assistant using only published catalogue data.
@@ -23,13 +23,13 @@ TBD after deployment
 
 ## NPM Packages Used
 - Runtime: `express`, `cors`, `helmet`, `morgan`, `dotenv`, `mongodb`, `jose`, `zod`, `@google/genai`
-- Development/test: `typescript`, `tsx`, `vitest`, `supertest`, `@types/cors`, `@types/express`, `@types/morgan`, `@types/node`, `@types/supertest`, `@better-auth/utils`
+- Development/test: `typescript`, `tsx`, `vitest`, `supertest`, `mongodb-memory-server`, `@types/cors`, `@types/express`, `@types/morgan`, `@types/node`, `@types/supertest`, `@better-auth/utils`
 
 ## Implemented API Endpoints
 All routes are prefixed with `/api/v1`.
 
 ### Health and authentication
-- `GET /health` — public service health check.
+- `GET /api/v1/health` — public service health check.
 - `GET /auth/me` — authenticated user profile.
 - `GET /auth/customer-zone`, `GET /auth/manager-zone`, `GET /auth/admin-zone` — role-scoped checks.
 - `GET /auth/ownership-check/:ownerId` — owner or admin.
@@ -58,7 +58,7 @@ All routes are prefixed with `/api/v1`.
 - `PATCH /bookings/:id/status` — manager-only event status workflow.
 
 ### Payments
-- `POST /payments/initiate` — booking owner only; allowed after `Completed`.
+- `POST /payments/initiate` — booking owner only; allowed for `Confirmed`, `Preparation`, `In Progress`, or `Completed` bookings.
 - `POST /payments/verify` — customer owner only; backend validates the transaction with SSLCommerz.
 - `POST /payments/sslcommerz/ipn` — gateway callback; returns a `verified` flag.
 - `GET /payments/transactions`, `GET /payments/transactions/:id` — role/ownership-scoped history.
@@ -82,12 +82,13 @@ Authentication uses BetterAuth JWTs verified against the configured JWKS endpoin
 5. Install dependencies with `npm install`, then start the development server with `npm run dev`.
 6. Checks: `npm run typecheck`, `npm test`, `npm run build`.
 7. To create the initial admin, set `SEED_ADMIN_NAME`, `SEED_ADMIN_EMAIL`, and `SEED_ADMIN_PASSWORD` locally and run `npm run seed:admin`.
-8. To prepare realistic sample categories and packages after a manager account exists, set the intended database environment and run `npm run seed:samples`.
+8. For a local Manager seed, set `SEED_MANAGER_EMAIL`, `SEED_MANAGER_NAME`, and `SEED_MANAGER_PASSWORD` in the server environment. The one-shot script reads `BETTER_AUTH_SECRET` from `client/.env.local` only when it is absent from the process environment. Remote targets and the `caterpro` database require `--confirm-production`; never use this flag without separate explicit authorization.
+9. To prepare realistic sample categories and packages after a manager account exists, set the intended database environment and run `npm run seed:samples`.
 
-`SSLCZ_STORE_ID`, `SSLCZ_STORE_PASSWD`, `SSLCZ_IS_LIVE`, `GEMINI_API_KEY`, and `GEMINI_MODEL` may be left blank or defaulted: payment initiation or assistant requests then return a clear `503`. Tests use injected in-memory repositories and an injected environment; they do not connect to MongoDB, read the real `.env` file, or insert fake database records.
+`SSLCZ_STORE_ID`, `SSLCZ_STORE_PASSWD`, and `SSLCZ_IS_LIVE` are the canonical SSLCommerz settings. Use `SSLCZ_IS_LIVE=false` for sandbox credentials or `true` for live credentials; production requires the mode to be explicit whenever credentials are configured. `SSLCZ_STORE_PASSWORD` is not read. Missing credentials leave payment initiation unavailable with a clear `503`. `GEMINI_API_KEY` and `GEMINI_MODEL` may be left blank or defaulted. Most tests use injected in-memory repositories and environments. The MongoDB transaction integration tests use a disposable in-memory replica set and do not connect to the configured production URI.
 
 ## Verification
-- `npm test`: 12 test files, 124 tests passed.
+- `npm test`: 15 test files, 159 tests passed, including isolated MongoDB integration tests.
 - `npm run typecheck`: passed.
 - `npm run build`: passed.
 - Lint: no `lint` script is configured.

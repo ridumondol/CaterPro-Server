@@ -6,11 +6,12 @@ import type { AuthenticatedRequest } from "../types/auth.types.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { AppError } from "../utils/AppError.js";
 import { currentUser, stringParam, validated } from "../utils/request.js";
-import { serializeUser } from "../domain/serialize.js";
+import { serializePackage, serializeUser } from "../domain/serialize.js";
 import {
   adminUserQuerySchema,
   changeRoleSchema,
   createManagerSchema,
+  packageQuerySchema,
   setActiveSchema,
 } from "../domain/schemas.js";
 import { hashPassword } from "../utils/password.js";
@@ -21,6 +22,20 @@ export function createAdminRouter(
 ): Router {
   const router = Router();
   router.use(authGuard, requireRole("admin"));
+
+  router.get(
+    "/packages",
+    validateRequest(packageQuerySchema, "query"),
+    asyncHandler<AuthenticatedRequest>(async (_req, res: Response) => {
+      const query = validated<ReturnType<typeof packageQuerySchema.parse>>(res, "query");
+      const result = await deps.packages.list({ ...query, includeHidden: true });
+      res.status(200).json({
+        success: true,
+        message: "Packages retrieved",
+        data: { items: result.items.map(serializePackage), total: result.total, page: result.page, limit: result.limit },
+      });
+    })
+  );
 
   router.get(
     "/users",
